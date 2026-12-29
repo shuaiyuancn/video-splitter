@@ -22,6 +22,13 @@ const KEYFRAME_SPEED: f64 = 8.0;
 /// Stills are taken this far from the end at the latest, where a frame exists.
 const END_MARGIN: f64 = 0.1;
 
+/// The folder for small copies, inside the folder the sessions are saved to.
+/// A copy has the same name as its session, because rallylog shows that name.
+pub const COPIES: &str = "for rallylog";
+/// rallylog uses a copy as it is only if it is no larger or faster than this.
+const COPY_FILTER: &str =
+    "fps=30:start_time=0,scale=-2:'trunc(min(720,ih)/2)*2':out_range=tv,format=yuv420p";
+
 /// Finds ffmpeg next to this program first, then on the PATH.
 fn ffmpeg() -> Command {
     let name = format!("ffmpeg{}", std::env::consts::EXE_SUFFIX);
@@ -365,6 +372,8 @@ pub fn thumbnails(
 pub struct Clip {
     pub segments: Vec<Segment>,
     pub output: PathBuf,
+    /// Where the small copy for rallylog goes.
+    pub copy: PathBuf,
 }
 
 impl Clip {
@@ -396,14 +405,19 @@ pub fn clips(folder: &Path, sessions: Vec<(Vec<Segment>, &str)>) -> Result<Vec<C
         if !name.is_empty() {
             base = format!("{base} {name}");
         }
-        let mut output = folder.join(format!("{base}.mp4"));
+        let paths = |file: String| (folder.join(&file), folder.join(COPIES).join(&file));
+        let (mut output, mut copy) = paths(format!("{base}.mp4"));
         for n in 2.. {
-            if !output.exists() {
+            if !output.exists() && !copy.exists() {
                 break;
             }
-            output = folder.join(format!("{base} ({n}).mp4"));
+            (output, copy) = paths(format!("{base} ({n}).mp4"));
         }
-        clips.push(Clip { segments, output });
+        clips.push(Clip {
+            segments,
+            output,
+            copy,
+        });
     }
     Ok(clips)
 }
@@ -427,6 +441,29 @@ fn export_clip(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Resu
         let _ = std::fs::remove_file(&clip.output);
     }
     result.with_context(|| format!("Could not write {}", clip.output.display()))
+}
+
+/// Encodes the exported session again as a small file for rallylog. It is made
+/// from that file, not from the recording, so times in both are the same.
+fn make_copy(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
+    if let Some(folder) = clip.copy.parent() {
+        std::fs::create_dir_all(folder)
+            .with_context(|| format!("Could not create the folder {}", folder.display()))?;
+    }
+    let mut command = ffmpeg();
+    command
+        .args(["-v", "error", "-n", "-i"])
+        .arg(&clip.output)
+        .args(["-map", "0:V:0", "-vf", COPY_FILTER])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
+        .args(["-maxrate", "4M", "-bufsize", "8M"])
+        // A keyframe every second keeps seeking quick in the browser.
+        .args(["-g", "30", "-movflags", "+faststart"]);
+    let result = run_export(command, &clip.copy, clip.duration(), cancel, progress);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&clip.copy);
+    }
+    result.with_context(|| format!("Could not write {}", clip.copy.display()))
 }
 
 /// Copies the pieces to a temporary folder first and then joins those files.
@@ -548,7 +585,9 @@ pub struct Export {
 
 #[derive(Clone, Default)]
 pub struct ExportState {
-    /// Finished clips, plus the finished part of the current one.
+    /// Whether the sessions are saved and the small copies are being made.
+    pub copying: bool,
+    /// Finished files, plus the finished part of the current one.
     pub done: f64,
     pub result: Option<Result<(), String>>,
 }
@@ -563,12 +602,26 @@ impl Export {
         };
         let (state, cancel) = (export.state.clone(), export.cancel.clone());
         std::thread::spawn(move || {
-            let result = clips.iter().enumerate().try_for_each(|(i, clip)| {
-                export_clip(clip, &cancel, |part| {
-                    state.lock().unwrap().done = i as f64 + part;
-                    repaint();
+            let report = |copying, done| {
+                let mut state = state.lock().unwrap();
+                state.copying = copying;
+                state.done = done;
+                drop(state);
+                repaint();
+            };
+            // The copies take longest, so every session is saved before them.
+            let result = clips
+                .iter()
+                .enumerate()
+                .try_for_each(|(i, clip)| {
+                    export_clip(clip, &cancel, |part| report(false, i as f64 + part))
                 })
-            });
+                .and_then(|()| {
+                    clips.iter().enumerate().try_for_each(|(i, clip)| {
+                        report(true, i as f64);
+                        make_copy(clip, &cancel, |part| report(true, i as f64 + part))
+                    })
+                });
             state.lock().unwrap().result = Some(result.map_err(|e| format!("{e:#}")));
             repaint();
         });
@@ -626,8 +679,9 @@ mod tests {
     }
 
     /// Decodes every frame that is stored, without filling gaps.
-    fn count_frames(path: &Path) -> usize {
+    fn count_frames(path: &Path, skip: &str) -> usize {
         let output = ffmpeg()
+            .args(["-skip_frame", skip])
             .arg("-i")
             .arg(path)
             .args(["-vf", "scale=16:16,format=gray", "-fps_mode", "passthrough"])
@@ -692,7 +746,7 @@ mod tests {
                 (length - seconds as f64).abs() < 0.2,
                 "{length} vs {seconds}"
             );
-            let frames = count_frames(&clip.output);
+            let frames = count_frames(&clip.output, "default");
             assert!(
                 frames.abs_diff(seconds * 30) <= 3,
                 "{frames} in {seconds} s"
@@ -705,8 +759,35 @@ mod tests {
                 .unwrap();
             assert!(!sound.success(), "there is an audio track");
         }
-        // The temporary folders are gone: two inputs and four clips are left.
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 6);
+        // The temporary folders are gone. Two inputs, four clips and the folder
+        // with the copies are left.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 7);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn small_copies_follow_the_rules_of_rallylog() {
+        let (folder, reel) = samples("copy", &["1920x1080", "320x180"]);
+        let sessions = vec![
+            (reel.segments(2.5, 6.0), "big"),
+            (reel.segments(22.0, 25.0), "small"),
+        ];
+        let clips = clips(&folder, sessions).unwrap();
+        export(&folder, clips.clone()).unwrap();
+        for (clip, size) in clips.iter().zip(["1280x720", "320x180"]) {
+            assert_eq!(clip.copy.file_name(), clip.output.file_name());
+            let session = open(clip.output.clone()).unwrap();
+            let copy = open(clip.copy.clone()).unwrap();
+            assert!((session.duration - copy.duration).abs() < 0.05);
+            for expected in ["h264", "yuv420p", size] {
+                assert!(copy.format.contains(expected), "{}", copy.format);
+            }
+            assert!(!copy.format.contains("yuv420p10"));
+            let frames = count_frames(&clip.copy, "default");
+            let keyframes = count_frames(&clip.copy, "nokey");
+            assert!((frames as f64 / 30.0 - copy.duration).abs() < 0.05);
+            assert!(keyframes >= frames.div_ceil(30), "{keyframes} of {frames}");
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 

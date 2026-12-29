@@ -21,7 +21,11 @@ You can reorder and remove videos in the list until you place the first mark.
 
 ## Output
 
-Each session becomes an MP4 file with the original picture and no sound, which is what [rallylog](https://github.com/shuaiyuancn/rallylog) needs. For rallylog, make one file per game.
+Each session becomes an MP4 file with the original picture and no sound. It stays on your PC.
+
+A small copy with the same name goes into the folder `for rallylog`. That is the one to upload to [rallylog](https://github.com/shuaiyuancn/rallylog). It is H.264 at up to 720p and 30 fps, and it starts at the same moment as the full-quality file, so times marked on one fit the other. Make one file per game.
+
+The sessions are saved first and the copies after that. The copies take much longer, because they are encoded. If you cancel while they are being made, the finished sessions stay.
 
 The files are saved next to the first video, named after the video they start in: `match_01.mp4`, `match_02 name.mp4` and so on. Existing files are never overwritten.
 
@@ -47,7 +51,7 @@ The files are saved next to the first video, named after the video they start in
 
 ## Build
 
-You need Rust, and `ffmpeg` on the PATH or next to the built program.
+You need Rust, and `ffmpeg` with libx264 on the PATH or next to the built program.
 
 ```
 cargo test
@@ -56,4 +60,4 @@ cargo run --release
 
 Pushing a tag such as `v0.1.0` publishes a release.
 
-The release bundles an LGPL build of [FFmpeg](https://ffmpeg.org) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds).
+The release bundles a build of [FFmpeg](https://ffmpeg.org) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), as a separate program under the GPL. It has to be the GPL build, because the small copies are made with x264.

@@ -266,14 +266,16 @@ impl App {
         ui.add(egui::Label::new(project.folder.to_string_lossy()).truncate());
         ui.add_space(4.0);
         if let Some(export) = &project.export {
-            let done = export.state().done;
-            ui.add(
-                egui::ProgressBar::new((done / export.total as f64) as f32).text(format!(
-                    "{} of {}",
-                    (done as usize + 1).min(export.total),
-                    export.total
-                )),
-            );
+            let state = export.state();
+            let what = if state.copying {
+                "Small copy"
+            } else {
+                "Session"
+            };
+            let current = (state.done as usize + 1).min(export.total);
+            let text = format!("{what} {current} of {}", export.total);
+            let done = state.done / export.total as f64;
+            ui.add(egui::ProgressBar::new(done as f32).text(text));
             if ui.button("Cancel").clicked() {
                 export.cancel();
             }
@@ -756,7 +758,12 @@ impl Project {
         let export = self.export.take()?;
         Some(match result {
             Ok(()) => Message {
-                text: format!("Exported {} to {}", export.total, export.folder.display()),
+                text: format!(
+                    "Exported {} to {}. Upload the small copies in “{}”.",
+                    export.total,
+                    export.folder.display(),
+                    media::COPIES
+                ),
                 error: false,
             },
             Err(text) => error(text),
