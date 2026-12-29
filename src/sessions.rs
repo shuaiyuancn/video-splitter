@@ -1,14 +1,99 @@
-//! The marks the user places on a recording. All times are in seconds.
+//! The marks the user places on the timeline. All times are in seconds.
 
 /// Marks closer together than this are treated as the same moment.
 const MIN_LENGTH: f64 = 0.1;
 
+/// A continuous stretch of the timeline.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub start: f64,
+    /// `None` while the part has a start but no end yet.
+    pub end: Option<f64>,
+}
+
+impl Part {
+    pub fn end_or(&self, default: f64) -> f64 {
+        self.end.unwrap_or(default)
+    }
+}
+
+/// What becomes one exported file: usually one part, more after a join.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Session {
-    pub start: f64,
-    /// `None` while the session has a start but no end yet.
-    pub end: Option<f64>,
+    /// Never empty, in order, without overlaps. Only the last can be open.
+    parts: Vec<Part>,
     pub name: String,
+}
+
+impl Session {
+    fn new(start: f64, end: Option<f64>) -> Self {
+        Self {
+            parts: vec![Part { start, end }],
+            name: String::new(),
+        }
+    }
+
+    pub fn parts(&self) -> &[Part] {
+        &self.parts
+    }
+
+    pub fn start(&self) -> f64 {
+        self.parts[0].start
+    }
+
+    pub fn end(&self) -> Option<f64> {
+        self.last().end
+    }
+
+    fn last(&self) -> Part {
+        *self.parts.last().expect("a session has a part")
+    }
+
+    fn last_mut(&mut self) -> &mut Part {
+        self.parts.last_mut().expect("a session has a part")
+    }
+
+    /// Restores the order of the parts and merges those that touch.
+    fn tidy(&mut self) {
+        self.parts.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.parts.dedup_by(|next, kept| {
+            let touching = kept.end.is_none_or(|end| next.start - end < MIN_LENGTH);
+            if touching {
+                kept.end = kept.end.zip(next.end).map(|(a, b)| a.max(b));
+            }
+            touching
+        });
+    }
+
+    /// Moves everything after `t` into a new session. Returns `None`, changing
+    /// nothing, if `t` is not inside this one.
+    fn split_off(&mut self, t: f64) -> Option<Self> {
+        let inside =
+            t - self.start() >= MIN_LENGTH && self.end().is_none_or(|end| end - t >= MIN_LENGTH);
+        if !inside {
+            return None;
+        }
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for part in self.parts.drain(..) {
+            if part.end.is_some_and(|end| end - t < MIN_LENGTH) {
+                before.push(part);
+            } else if t - part.start < MIN_LENGTH {
+                after.push(part);
+            } else {
+                before.push(Part {
+                    end: Some(t),
+                    ..part
+                });
+                after.push(Part { start: t, ..part });
+            }
+        }
+        self.parts = before;
+        Some(Self {
+            parts: after,
+            name: String::new(),
+        })
+    }
 }
 
 #[derive(Default)]
@@ -30,9 +115,9 @@ impl Sessions {
     /// Starts a session. If one is already open, its start moves instead.
     pub fn start(&mut self, t: f64) {
         self.edit(|list| {
-            match list.iter_mut().find(|s| s.end.is_none()) {
-                Some(open) => open.start = t,
-                None => list.push(new_session(t, None)),
+            match list.iter_mut().find(|s| s.end().is_none()) {
+                Some(open) => open.last_mut().start = t,
+                None => list.push(Session::new(t, None)),
             }
             Ok(())
         })
@@ -41,56 +126,67 @@ impl Sessions {
 
     /// Ends the open session.
     pub fn end(&mut self, t: f64) -> Result<(), &'static str> {
-        self.edit(|list| {
-            let open = list
-                .iter_mut()
-                .find(|s| s.end.is_none())
-                .ok_or("Press S to mark a start first")?;
-            if t - open.start < MIN_LENGTH {
-                return Err("The end has to come after the start");
-            }
-            open.end = Some(t);
-            Ok(())
-        })
+        let open = self
+            .list
+            .iter()
+            .position(|s| s.end().is_none())
+            .ok_or("Press S to mark a start first")?;
+        self.set_end(open, t)
     }
 
     /// Cuts at `t`: one session ends there and the next one starts there.
+    /// Between the parts of a joined session, this takes the join apart.
     pub fn split(&mut self, t: f64) -> Result<(), &'static str> {
         self.edit(|list| {
             if t < MIN_LENGTH {
                 return Err("Move past the beginning before splitting");
             }
             if list.is_empty() {
-                list.push(new_session(0.0, Some(t)));
-                list.push(new_session(t, None));
-                return Ok(());
+                list.push(Session::new(0.0, None));
             }
-            let session = list
+            let after = list
                 .iter_mut()
-                .find(|s| t - s.start >= MIN_LENGTH && s.end.is_none_or(|e| e - t >= MIN_LENGTH))
+                .find_map(|s| s.split_off(t))
                 .ok_or("There is no session here to split")?;
-            let end = session.end.replace(t);
-            list.push(new_session(t, end));
+            list.push(after);
+            Ok(())
+        })
+    }
+
+    /// Joins a session with the one after it. What lies between them is left out.
+    pub fn join_next(&mut self, index: usize) -> Result<(), &'static str> {
+        self.edit(|list| {
+            if index + 1 >= list.len() {
+                return Err("There is no session after this one to join");
+            }
+            let next = list.remove(index + 1);
+            let session = &mut list[index];
+            session.parts.extend(next.parts);
+            if session.name.is_empty() {
+                session.name = next.name;
+            }
             Ok(())
         })
     }
 
     pub fn set_start(&mut self, index: usize, t: f64) -> Result<(), &'static str> {
         self.edit(|list| {
-            if list[index].end.is_some_and(|e| e - t < MIN_LENGTH) {
+            let first = &mut list[index].parts[0];
+            if first.end.is_some_and(|end| end - t < MIN_LENGTH) {
                 return Err("The start has to come before the end");
             }
-            list[index].start = t;
+            first.start = t;
             Ok(())
         })
     }
 
     pub fn set_end(&mut self, index: usize, t: f64) -> Result<(), &'static str> {
         self.edit(|list| {
-            if t - list[index].start < MIN_LENGTH {
+            let last = list[index].last_mut();
+            if t - last.start < MIN_LENGTH {
                 return Err("The end has to come after the start");
             }
-            list[index].end = Some(t);
+            last.end = Some(t);
             Ok(())
         })
     }
@@ -121,17 +217,10 @@ impl Sessions {
     ) -> Result<(), &'static str> {
         let mut next = self.list.clone();
         change(&mut next)?;
-        next.sort_by(|a, b| a.start.total_cmp(&b.start));
+        next.iter_mut().for_each(Session::tidy);
+        next.sort_by(|a, b| a.start().total_cmp(&b.start()));
         self.undo.push(std::mem::replace(&mut self.list, next));
         Ok(())
-    }
-}
-
-fn new_session(start: f64, end: Option<f64>) -> Session {
-    Session {
-        start,
-        end,
-        name: String::new(),
     }
 }
 
@@ -151,17 +240,28 @@ pub fn format_time(t: f64) -> String {
 mod tests {
     use super::*;
 
-    fn ranges(s: &Sessions) -> Vec<(f64, Option<f64>)> {
-        s.list().iter().map(|s| (s.start, s.end)).collect()
+    /// The parts of every session, as start and end pairs.
+    fn ranges(s: &Sessions) -> Vec<Vec<(f64, Option<f64>)>> {
+        s.list()
+            .iter()
+            .map(|s| s.parts().iter().map(|p| (p.start, p.end)).collect())
+            .collect()
+    }
+
+    fn marked(sessions: &[(f64, f64)]) -> Sessions {
+        let mut s = Sessions::default();
+        for &(start, end) in sessions {
+            s.start(start);
+            s.end(end).unwrap();
+        }
+        s
     }
 
     #[test]
     fn start_and_end_mark_a_session() {
-        let mut s = Sessions::default();
-        s.start(10.0);
-        s.end(20.0).unwrap();
+        let mut s = marked(&[(10.0, 20.0)]);
         s.start(30.0);
-        assert_eq!(ranges(&s), [(10.0, Some(20.0)), (30.0, None)]);
+        assert_eq!(ranges(&s), [[(10.0, Some(20.0))], [(30.0, None)]]);
     }
 
     #[test]
@@ -169,7 +269,7 @@ mod tests {
         let mut s = Sessions::default();
         s.start(10.0);
         s.start(12.0);
-        assert_eq!(ranges(&s), [(12.0, None)]);
+        assert_eq!(ranges(&s), [[(12.0, None)]]);
     }
 
     #[test]
@@ -178,7 +278,7 @@ mod tests {
         assert!(s.end(5.0).is_err());
         s.start(10.0);
         assert!(s.end(9.0).is_err());
-        assert_eq!(ranges(&s), [(10.0, None)]);
+        assert_eq!(ranges(&s), [[(10.0, None)]]);
         s.undo();
         assert!(s.list().is_empty());
         assert!(!s.can_undo());
@@ -191,35 +291,84 @@ mod tests {
         s.split(200.0).unwrap();
         assert_eq!(
             ranges(&s),
-            [(0.0, Some(100.0)), (100.0, Some(200.0)), (200.0, None)]
+            [
+                [(0.0, Some(100.0))],
+                [(100.0, Some(200.0))],
+                [(200.0, None)]
+            ]
         );
     }
 
     #[test]
     fn splitting_a_closed_session_keeps_its_end() {
-        let mut s = Sessions::default();
-        s.start(10.0);
-        s.end(50.0).unwrap();
+        let mut s = marked(&[(10.0, 50.0)]);
         s.split(30.0).unwrap();
-        assert_eq!(ranges(&s), [(10.0, Some(30.0)), (30.0, Some(50.0))]);
+        assert_eq!(ranges(&s), [[(10.0, Some(30.0))], [(30.0, Some(50.0))]]);
         assert!(s.split(60.0).is_err());
     }
 
     #[test]
+    fn joining_leaves_out_the_gap() {
+        let mut s = marked(&[(10.0, 20.0), (30.0, 40.0), (50.0, 60.0)]);
+        *s.name_mut(1) = "final".to_owned();
+        s.join_next(0).unwrap();
+        assert_eq!(
+            ranges(&s),
+            [
+                vec![(10.0, Some(20.0)), (30.0, Some(40.0))],
+                vec![(50.0, Some(60.0))]
+            ]
+        );
+        assert_eq!(s.list()[0].name, "final");
+        assert!(s.join_next(1).is_err());
+    }
+
+    #[test]
+    fn joining_sessions_that_touch_makes_one_part() {
+        let mut s = marked(&[(10.0, 50.0)]);
+        s.split(30.0).unwrap();
+        s.join_next(0).unwrap();
+        assert_eq!(ranges(&s), [[(10.0, Some(50.0))]]);
+    }
+
+    #[test]
+    fn a_joined_session_can_be_split_anywhere() {
+        let mut s = marked(&[(10.0, 20.0), (30.0, 40.0)]);
+        s.join_next(0).unwrap();
+        s.split(35.0).unwrap();
+        assert_eq!(
+            ranges(&s),
+            [
+                vec![(10.0, Some(20.0)), (30.0, Some(35.0))],
+                vec![(35.0, Some(40.0))]
+            ]
+        );
+        s.undo();
+        s.split(25.0).unwrap();
+        assert_eq!(ranges(&s), [[(10.0, Some(20.0))], [(30.0, Some(40.0))]]);
+    }
+
+    #[test]
+    fn an_open_session_can_be_joined_and_then_ended() {
+        let mut s = marked(&[(10.0, 20.0)]);
+        s.start(30.0);
+        s.join_next(0).unwrap();
+        assert_eq!(s.list()[0].end(), None);
+        s.end(40.0).unwrap();
+        assert_eq!(ranges(&s), [[(10.0, Some(20.0)), (30.0, Some(40.0))]]);
+    }
+
+    #[test]
     fn edits_keep_the_order_and_can_be_undone() {
-        let mut s = Sessions::default();
-        s.start(50.0);
-        s.end(60.0).unwrap();
-        s.start(10.0);
-        s.end(20.0).unwrap();
-        assert_eq!(ranges(&s), [(10.0, Some(20.0)), (50.0, Some(60.0))]);
+        let mut s = marked(&[(50.0, 60.0), (10.0, 20.0)]);
+        assert_eq!(ranges(&s), [[(10.0, Some(20.0))], [(50.0, Some(60.0))]]);
         assert!(s.set_start(0, 25.0).is_err());
         s.set_end(0, 25.0).unwrap();
         s.remove(1);
-        assert_eq!(ranges(&s), [(10.0, Some(25.0))]);
+        assert_eq!(ranges(&s), [[(10.0, Some(25.0))]]);
         s.undo();
         s.undo();
-        assert_eq!(ranges(&s), [(10.0, Some(20.0)), (50.0, Some(60.0))]);
+        assert_eq!(ranges(&s), [[(10.0, Some(20.0))], [(50.0, Some(60.0))]]);
     }
 
     #[test]

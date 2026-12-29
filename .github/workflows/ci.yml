@@ -55,8 +55,9 @@ jobs:
       - name: Open a video in the packaged app
         shell: pwsh
         run: |
-          package\ffmpeg.exe -v error -f lavfi -i testsrc=s=1920x1080:r=60:d=60 -c:v mpeg4 -g 60 sample.mp4
-          $app = Start-Process package\video-splitter.exe -ArgumentList sample.mp4 -PassThru
+          package\ffmpeg.exe -v error -f lavfi -i testsrc=s=1920x1080:r=60:d=60 -c:v mpeg4 -g 60 "sample 1.mp4"
+          Copy-Item "sample 1.mp4" "sample 2.mp4"
+          $app = Start-Process package\video-splitter.exe -ArgumentList "`"sample 1.mp4`"", "`"sample 2.mp4`"" -PassThru
           Start-Sleep 15
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
           $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds

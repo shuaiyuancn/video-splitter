@@ -2,13 +2,15 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::reel::{Reel, Segment, Source};
 
 /// Every preview frame is letterboxed to this size, so no video size is needed.
 pub const PREVIEW: (usize, usize) = (1280, 720);
@@ -42,20 +44,51 @@ fn ffmpeg() -> Command {
     command
 }
 
-/// Returns the length of the video in seconds.
-pub fn duration(path: &Path) -> Result<f64> {
+/// Reads the length and format of a video.
+pub fn open(path: PathBuf) -> Result<Source> {
     // Without an output file ffmpeg prints what it knows and exits with an error.
     let output = ffmpeg()
         .arg("-i")
-        .arg(path)
+        .arg(&path)
         .stderr(Stdio::piped())
         .output()
         .context("Could not run ffmpeg. Keep ffmpeg.exe in the same folder as this program")?;
     let text = String::from_utf8_lossy(&output.stderr);
-    if !text.contains("Video:") {
-        bail!("{} is not a video ffmpeg can read", path.display());
-    }
-    parse_duration(&text).context("The video does not say how long it is")
+    let format = parse_format(&text)
+        .with_context(|| format!("{} is not a video ffmpeg can read", path.display()))?;
+    let duration = parse_duration(&text)
+        .with_context(|| format!("{} does not say how long it is", path.display()))?;
+    Ok(Source {
+        path,
+        duration,
+        format,
+    })
+}
+
+/// Keeps what has to match before videos can be joined without re-encoding.
+/// Bit rate and average frame rate differ between takes and do not matter.
+fn parse_format(text: &str) -> Option<String> {
+    let stream = text
+        .lines()
+        .filter(|line| !line.contains("(attached pic)"))
+        .find_map(|line| line.split_once("Video: "))?
+        .1
+        .replace("(default)", "");
+    let mut kept: Vec<_> = stream
+        .split(',')
+        .map(str::trim)
+        .filter(|d| {
+            ![" kb/s", " fps", " tbr"]
+                .iter()
+                .any(|unit| d.ends_with(unit))
+        })
+        .collect();
+    kept.extend(
+        text.lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("displaymatrix:")),
+    );
+    Some(kept.join(", "))
 }
 
 fn parse_duration(text: &str) -> Option<f64> {
@@ -109,12 +142,11 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn new(path: PathBuf, duration: f64, repaint: impl Fn() + Send + 'static) -> Self {
+    pub fn new(reel: Reel, repaint: impl Fn() + Send + 'static) -> Self {
         let (requests, receiver) = channel();
         let latest = Arc::new(Mutex::new(Latest::default()));
         let worker = PlayerThread {
-            path,
-            duration,
+            reel,
             latest: latest.clone(),
             repaint: Box::new(repaint),
         };
@@ -154,8 +186,7 @@ impl Player {
 }
 
 struct PlayerThread {
-    path: PathBuf,
-    duration: f64,
+    reel: Reel,
     latest: Arc<Mutex<Latest>>,
     repaint: Box<dyn Fn() + Send>,
 }
@@ -187,8 +218,7 @@ impl PlayerThread {
     }
 
     fn still(&self, request: u64, time: f64) {
-        let at = time.min(self.duration - END_MARGIN).max(0.0);
-        if let Some(rgba) = still(&self.path, at, PREVIEW, false) {
+        if let Some(rgba) = still(&self.reel, time, PREVIEW, false) {
             self.publish(Frame {
                 time,
                 request,
@@ -198,54 +228,71 @@ impl PlayerThread {
     }
 
     fn play(&self, request: u64, from: f64, speed: f64, requests: &Receiver<(u64, Show)>) -> Next {
-        let mut command = ffmpeg();
-        if speed >= KEYFRAME_SPEED {
-            command.args(["-skip_frame", "nokey"]);
-        }
-        let filter = format!(
-            "setpts=PTS/{speed},fps={PREVIEW_FPS}:start_time=0,{}",
-            fit(PREVIEW)
-        );
-        command
-            .args(["-ss", &from.to_string(), "-i"])
-            .arg(&self.path)
-            .args(["-map", "0:V:0", "-vf", &filter, "-f", "rawvideo", "-"])
-            .stdout(Stdio::piped());
-        let Ok(child) = command.spawn() else {
-            return Next::Wait;
-        };
-        let mut child = KillOnDrop(child);
-        let mut stdout = child.0.stdout.take().expect("stdout is piped");
-
-        let mut clock: Option<Instant> = None;
-        for n in 0u32.. {
-            let Some(rgba) = read_frame(&mut stdout, PREVIEW) else {
-                self.latest.lock().unwrap().ended = Some(request);
-                (self.repaint)();
+        let mut clock = Clock::default();
+        let mut position = from;
+        // Each video has its own ffmpeg, started when the one before it ends.
+        for segment in self.reel.segments(from, self.reel.duration()) {
+            let length = segment.end - segment.start;
+            let Ok((_child, mut stdout)) = play_segment(&segment, speed) else {
                 return Next::Wait;
             };
-            match requests.try_recv() {
-                Ok(newer) => return Next::Request(newer),
-                Err(TryRecvError::Disconnected) => return Next::Stop,
-                Err(TryRecvError::Empty) => {}
-            }
-            let offset = Duration::from_secs_f64(f64::from(n) / PREVIEW_FPS);
-            let now = Instant::now();
-            match clock {
-                Some(start) if start + offset > now => {
-                    std::thread::sleep(start + offset - now);
+            for n in 0u32.. {
+                let Some(rgba) = read_frame(&mut stdout, PREVIEW) else {
+                    break;
+                };
+                match requests.try_recv() {
+                    Ok(newer) => return Next::Request(newer),
+                    Err(TryRecvError::Disconnected) => return Next::Stop,
+                    Err(TryRecvError::Empty) => {}
                 }
-                // The first frame, or decoding fell behind: go on from here
-                // instead of rushing to catch up.
-                _ => clock = now.checked_sub(offset),
+                clock.wait();
+                self.publish(Frame {
+                    time: position + (f64::from(n) * speed / PREVIEW_FPS).min(length),
+                    request,
+                    rgba,
+                });
             }
-            self.publish(Frame {
-                time: (from + f64::from(n) * speed / PREVIEW_FPS).min(self.duration),
-                request,
-                rgba,
-            });
+            position += length;
         }
+        self.latest.lock().unwrap().ended = Some(request);
+        (self.repaint)();
         Next::Wait
+    }
+}
+
+/// Starts decoding a segment as raw preview frames, already sped up.
+fn play_segment(segment: &Segment, speed: f64) -> std::io::Result<(KillOnDrop, ChildStdout)> {
+    let mut command = ffmpeg();
+    if speed >= KEYFRAME_SPEED {
+        command.args(["-skip_frame", "nokey"]);
+    }
+    let filter = format!(
+        "setpts=PTS/{speed},fps={PREVIEW_FPS}:start_time=0,{}",
+        fit(PREVIEW)
+    );
+    let mut child = command
+        .args(["-ss", &segment.start.to_string(), "-i"])
+        .arg(&segment.source.path)
+        .args(["-map", "0:V:0", "-vf", &filter, "-f", "rawvideo", "-"])
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().expect("stdout is piped");
+    Ok((KillOnDrop(child), stdout))
+}
+
+/// Spaces frames evenly. When decoding falls behind, it goes on from there
+/// instead of rushing to catch up.
+#[derive(Default)]
+struct Clock {
+    next: Option<Instant>,
+}
+
+impl Clock {
+    fn wait(&mut self) {
+        let now = Instant::now();
+        let due = self.next.unwrap_or(now).max(now);
+        std::thread::sleep(due - now);
+        self.next = Some(due + Duration::from_secs_f64(1.0 / PREVIEW_FPS));
     }
 }
 
@@ -265,14 +312,17 @@ impl Drop for KillOnDrop {
 }
 
 /// Decodes the frame at `t`, or with `keyframe` the closest one that is quick to get.
-fn still(path: &Path, t: f64, size: (usize, usize), keyframe: bool) -> Option<Vec<u8>> {
+fn still(reel: &Reel, t: f64, size: (usize, usize), keyframe: bool) -> Option<Vec<u8>> {
+    let (index, offset) = reel.at(t);
+    let source = reel.sources.get(index)?;
+    let at = (t - offset).min(source.duration - END_MARGIN).max(0.0);
     let mut command = ffmpeg();
     if keyframe {
         command.args(["-noaccurate_seek", "-skip_frame", "nokey"]);
     }
     let output = command
-        .args(["-ss", &t.to_string(), "-i"])
-        .arg(path)
+        .args(["-ss", &at.to_string(), "-i"])
+        .arg(&source.path)
         .args(["-map", "0:V:0", "-frames:v", "1", "-vf", &fit(size)])
         .args(["-f", "rawvideo", "-"])
         .stdout(Stdio::piped())
@@ -284,20 +334,20 @@ fn still(path: &Path, t: f64, size: (usize, usize), keyframe: bool) -> Option<Ve
 /// Decodes `count` evenly spaced thumbnails, sending each with its position.
 /// Stops when the receiver is dropped.
 pub fn thumbnails(
-    path: PathBuf,
-    duration: f64,
+    reel: Reel,
     count: usize,
     repaint: impl Fn() + Send + Sync + 'static,
 ) -> Receiver<(usize, Vec<u8>)> {
     const WORKERS: usize = 3;
     let (sender, receiver) = channel();
+    let duration = reel.duration();
     let repaint = Arc::new(repaint);
     for worker in 0..WORKERS {
-        let (path, sender, repaint) = (path.clone(), sender.clone(), repaint.clone());
+        let (reel, sender, repaint) = (reel.clone(), sender.clone(), repaint.clone());
         std::thread::spawn(move || {
             for i in (worker..count).step_by(WORKERS) {
                 let t = (i as f64 + 0.5) * duration / count as f64;
-                let Some(rgba) = still(&path, t, THUMB, true) else {
+                let Some(rgba) = still(&reel, t, THUMB, true) else {
                     continue;
                 };
                 if sender.send((i, rgba)).is_err() {
@@ -310,36 +360,52 @@ pub fn thumbnails(
     receiver
 }
 
+/// One file to export, made of one or more pieces.
 #[derive(Clone, Debug)]
 pub struct Clip {
-    pub start: f64,
-    pub end: f64,
+    pub segments: Vec<Segment>,
     pub output: PathBuf,
 }
 
-/// Picks an output path for each session that does not overwrite anything.
-pub fn clips(source: &Path, folder: &Path, sessions: &[(f64, f64, &str)]) -> Vec<Clip> {
-    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
-    let extension = source.extension().unwrap_or_default().to_string_lossy();
-    sessions
-        .iter()
-        .enumerate()
-        .map(|(i, &(start, end, name))| {
-            let mut base = format!("{stem}_{:02}", i + 1);
-            let name = safe_name(name);
-            if !name.is_empty() {
-                base = format!("{base} {name}");
+impl Clip {
+    fn duration(&self) -> f64 {
+        self.segments.iter().map(|s| s.end - s.start).sum()
+    }
+}
+
+/// Plans the file for each session, given its pieces and name. Files are named
+/// after the first video in them and never overwrite anything.
+pub fn clips(folder: &Path, sessions: Vec<(Vec<Segment>, &str)>) -> Result<Vec<Clip>> {
+    let mut clips = Vec::new();
+    for (i, (segments, name)) in sessions.into_iter().enumerate() {
+        let number = i + 1;
+        let first = &segments
+            .first()
+            .with_context(|| format!("Session {number} is empty"))?
+            .source;
+        if let Some(other) = segments.iter().find(|s| s.source.format != first.format) {
+            bail!(
+                "Session {number} joins {} and {}, which were recorded with different settings",
+                first.name(),
+                other.source.name()
+            );
+        }
+        let stem = first.path.file_stem().unwrap_or_default();
+        let mut base = format!("{}_{number:02}", stem.to_string_lossy());
+        let name = safe_name(name);
+        if !name.is_empty() {
+            base = format!("{base} {name}");
+        }
+        let mut output = folder.join(format!("{base}.mp4"));
+        for n in 2.. {
+            if !output.exists() {
+                break;
             }
-            let mut output = folder.join(format!("{base}.{extension}"));
-            for n in 2.. {
-                if !output.exists() {
-                    break;
-                }
-                output = folder.join(format!("{base} ({n}).{extension}"));
-            }
-            Clip { start, end, output }
-        })
-        .collect()
+            output = folder.join(format!("{base} ({n}).mp4"));
+        }
+        clips.push(Clip { segments, output });
+    }
+    Ok(clips)
 }
 
 /// Drops the characters Windows does not allow in file names.
@@ -351,23 +417,97 @@ fn safe_name(name: &str) -> String {
     kept.trim().trim_end_matches('.').to_owned()
 }
 
-/// Copies one clip out of `source` without re-encoding. The copy starts at the
-/// last keyframe before `clip.start`, so it can begin slightly early.
-fn export_clip(
-    source: &Path,
-    clip: &Clip,
+/// Writes one clip without re-encoding. Nothing is left behind if it fails.
+fn export_clip(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
+    let result = match clip.segments.as_slice() {
+        [segment] => copy_segment(segment, &clip.output, cancel, progress),
+        _ => join_segments(clip, cancel, progress),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&clip.output);
+    }
+    result.with_context(|| format!("Could not write {}", clip.output.display()))
+}
+
+/// Copies the pieces to a temporary folder first and then joins those files.
+/// ffmpeg can also cut and join in one go, but cuts between keyframes then
+/// leave overlapping timestamps.
+fn join_segments(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
+    let folder = TempFolder::create(clip.output.with_extension("parts"))?;
+    let mut list = String::new();
+    let mut copied = 0.0;
+    for (i, segment) in clip.segments.iter().enumerate() {
+        let name = format!("{i}.mp4");
+        let length = segment.end - segment.start;
+        copy_segment(segment, &folder.0.join(&name), cancel, |part| {
+            progress((copied + part * length) / clip.duration() / 2.0);
+        })?;
+        copied += length;
+        list += &format!("file '{name}'\n");
+    }
+    let list_path = folder.0.join("list.txt");
+    std::fs::write(&list_path, list)?;
+
+    let mut command = ffmpeg();
+    command
+        .args(["-v", "error", "-n", "-f", "concat", "-i"])
+        .arg(&list_path)
+        // The list has no metadata, so take the recording date from the first piece.
+        .arg("-i")
+        .arg(folder.0.join("0.mp4"))
+        .args(["-map", "0", "-map_metadata", "1", "-c", "copy"]);
+    run_export(command, &clip.output, clip.duration(), cancel, |part| {
+        progress(0.5 + part / 2.0);
+    })
+}
+
+/// A folder that is deleted again when this is dropped.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    /// Fails if the folder exists, so it never deletes files of the user.
+    fn create(path: PathBuf) -> Result<Self> {
+        std::fs::create_dir(&path)
+            .with_context(|| format!("Could not create the folder {}", path.display()))?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copies the picture of a piece, without sound. The copy starts at the last
+/// keyframe before the piece, so it can begin slightly early.
+fn copy_segment(
+    segment: &Segment,
+    output: &Path,
     cancel: &AtomicBool,
     progress: impl Fn(f64),
 ) -> Result<()> {
-    let length = clip.end - clip.start;
-    let mut child = ffmpeg()
-        .args(["-v", "error", "-n", "-ss", &clip.start.to_string(), "-i"])
-        .arg(source)
-        .args(["-t", &length.to_string()])
-        // Cameras add data tracks that ffmpeg cannot copy, so take only these.
-        .args(["-map", "0:V:0", "-map", "0:a?", "-c", "copy"])
-        .args(["-avoid_negative_ts", "make_zero", "-progress", "pipe:1"])
-        .arg(&clip.output)
+    let length = segment.end - segment.start;
+    let mut command = ffmpeg();
+    command
+        .args(["-v", "error", "-n", "-ss", &segment.start.to_string(), "-i"])
+        .arg(&segment.source.path)
+        .args(["-t", &length.to_string(), "-map", "0:V:0", "-c", "copy"])
+        .args(["-avoid_negative_ts", "make_zero"]);
+    run_export(command, output, length, cancel, progress)
+}
+
+/// Runs an ffmpeg command that writes `length` seconds of video to `output`.
+fn run_export(
+    mut command: Command,
+    output: &Path,
+    length: f64,
+    cancel: &AtomicBool,
+    progress: impl Fn(f64),
+) -> Result<()> {
+    let mut child = command
+        .args(["-progress", "pipe:1"])
+        .arg(output)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -389,19 +529,12 @@ fn export_clip(
             progress((us / 1e6 / length).clamp(0.0, 1.0));
         }
     }
-    let cancelled = cancel.load(Ordering::Relaxed);
-    if cancelled {
-        let _ = child.0.kill();
+    if cancel.load(Ordering::Relaxed) {
+        bail!("The export was cancelled");
     }
     let status = child.0.wait()?;
     let errors = errors.join().unwrap_or_default();
-    if cancelled || !status.success() {
-        let _ = std::fs::remove_file(&clip.output);
-        if cancelled {
-            bail!("Cancelled");
-        }
-        bail!("Could not write {}: {errors}", clip.output.display());
-    }
+    ensure!(status.success(), "{errors}");
     Ok(())
 }
 
@@ -421,12 +554,7 @@ pub struct ExportState {
 }
 
 impl Export {
-    pub fn start(
-        source: PathBuf,
-        folder: PathBuf,
-        clips: Vec<Clip>,
-        repaint: impl Fn() + Send + 'static,
-    ) -> Self {
+    pub fn start(folder: PathBuf, clips: Vec<Clip>, repaint: impl Fn() + Send + 'static) -> Self {
         let export = Self {
             total: clips.len(),
             folder,
@@ -436,7 +564,7 @@ impl Export {
         let (state, cancel) = (export.state.clone(), export.cancel.clone());
         std::thread::spawn(move || {
             let result = clips.iter().enumerate().try_for_each(|(i, clip)| {
-                export_clip(&source, clip, &cancel, |part| {
+                export_clip(clip, &cancel, |part| {
                     state.lock().unwrap().done = i as f64 + part;
                     repaint();
                 })
@@ -460,21 +588,25 @@ impl Export {
 mod tests {
     use super::*;
 
-    /// A 20 second test video with a keyframe every second.
-    fn sample(name: &str) -> (PathBuf, PathBuf) {
-        let folder = std::env::temp_dir().join(format!("splitter-{name}-{}", std::process::id()));
+    /// Makes a folder with 20 second test videos that have a keyframe every second.
+    fn samples(test: &str, sizes: &[&str]) -> (PathBuf, Reel) {
+        let folder = std::env::temp_dir().join(format!("splitter-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let path = folder.join("court 1.mp4");
-        let status = ffmpeg()
-            .args(["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=20"])
-            .args(["-f", "lavfi", "-i", "sine=d=20"])
-            .args(["-c:v", "mpeg4", "-g", "30", "-c:a", "aac"])
-            .arg(&path)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        (folder, path)
+        let mut reel = Reel::default();
+        for (i, size) in sizes.iter().enumerate() {
+            let path = folder.join(format!("court's {}.mp4", i + 1));
+            let status = ffmpeg()
+                .args(["-f", "lavfi", "-i", &format!("testsrc=s={size}:r=30:d=20")])
+                .args(["-f", "lavfi", "-i", "sine=d=20"])
+                .args(["-c:v", "mpeg4", "-g", "30", "-c:a", "aac"])
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            reel.sources.push(open(path).unwrap());
+        }
+        (folder, reel)
     }
 
     fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
@@ -488,69 +620,146 @@ mod tests {
         }
     }
 
+    fn export(folder: &Path, clips: Vec<Clip>) -> Result<(), String> {
+        let export = Export::start(folder.to_owned(), clips, || ());
+        wait_for(|| export.state().result)
+    }
+
+    /// Decodes every frame that is stored, without filling gaps.
+    fn count_frames(path: &Path) -> usize {
+        let output = ffmpeg()
+            .arg("-i")
+            .arg(path)
+            .args(["-vf", "scale=16:16,format=gray", "-fps_mode", "passthrough"])
+            .args(["-f", "rawvideo", "-"])
+            .stdout(Stdio::piped())
+            .output()
+            .unwrap();
+        output.stdout.len() / (16 * 16)
+    }
+
     #[test]
-    fn durations_are_parsed() {
-        let text = "  Duration: 01:02:03.50, start: 0.000000, bitrate: 1 kb/s";
+    fn stream_information_is_parsed() {
+        let text = "  Duration: 01:02:03.50, start: 0.000000, bitrate: 1 kb/s
+  Stream #0:0(und): Video: h264 (High), yuv420p, 1920x1080, 8 kb/s, 59.94 fps, 59.94 tbr, 60k tbn (default)
+      displaymatrix: rotation of 90.00 degrees
+  Stream #0:1(und): Audio: aac (LC), 48000 Hz, stereo, fltp, 128 kb/s (default)";
         assert_eq!(parse_duration(text), Some(3723.5));
         assert_eq!(parse_duration("Duration: N/A, start"), None);
+        assert_eq!(
+            parse_format(text).unwrap(),
+            "h264 (High), yuv420p, 1920x1080, 60k tbn, displaymatrix: rotation of 90.00 degrees"
+        );
+        assert_eq!(parse_format("Stream #0:0: Audio: mp3"), None);
     }
 
     #[test]
     fn names_are_safe_and_nothing_is_overwritten() {
         assert_eq!(safe_name(" vs. A/B: final? "), "vs. AB final");
-        let (folder, path) = sample("names");
-        std::fs::write(folder.join("court 1_01.mp4"), "").unwrap();
-        let clips = clips(&path, &folder, &[(0.0, 1.0, ""), (1.0, 2.0, "Ann")]);
-        assert_eq!(clips[0].output, folder.join("court 1_01 (2).mp4"));
-        assert_eq!(clips[1].output, folder.join("court 1_02 Ann.mp4"));
+        let (folder, reel) = samples("names", &["320x180"]);
+        std::fs::write(folder.join("court's 1_01.mp4"), "").unwrap();
+        let sessions = vec![
+            (reel.segments(0.0, 1.0), ""),
+            (reel.segments(1.0, 2.0), "Ann"),
+        ];
+        let clips = clips(&folder, sessions).unwrap();
+        assert_eq!(clips[0].output, folder.join("court's 1_01 (2).mp4"));
+        assert_eq!(clips[1].output, folder.join("court's 1_02 Ann.mp4"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn exported_clips_have_the_marked_length() {
-        let (folder, path) = sample("export");
-        assert!((duration(&path).unwrap() - 20.0).abs() < 0.2);
-        let clips = clips(&path, &folder, &[(2.0, 7.0, ""), (10.5, 20.0, "last")]);
-        let export = Export::start(path, folder.clone(), clips.clone(), || ());
-        wait_for(|| export.state().result).unwrap();
-        // The second one starts at the keyframe half a second earlier.
-        for (clip, expected) in clips.iter().zip([5.0, 10.0]) {
-            let actual = duration(&clip.output).unwrap();
-            assert!((actual - expected).abs() < 0.2, "{actual} vs {expected}");
+    fn exported_clips_are_silent_and_have_the_marked_length() {
+        let (folder, reel) = samples("export", &["320x180", "320x180"]);
+        let mut skipping = reel.segments(3.0, 6.0);
+        skipping.extend(reel.segments(10.0, 12.0));
+        skipping.extend(reel.segments(30.0, 34.0));
+        let clips = clips(
+            &folder,
+            vec![
+                (reel.segments(2.0, 7.0), ""),
+                // Starts at the keyframe half a second earlier.
+                (reel.segments(10.5, 20.0), "late"),
+                (reel.segments(15.0, 25.0), "across"),
+                (skipping, "joined"),
+            ],
+        )
+        .unwrap();
+        export(&folder, clips.clone()).unwrap();
+        for (clip, seconds) in clips.iter().zip([5usize, 10, 10, 9]) {
+            let length = open(clip.output.clone()).unwrap().duration;
+            assert!(
+                (length - seconds as f64).abs() < 0.2,
+                "{length} vs {seconds}"
+            );
+            let frames = count_frames(&clip.output);
+            assert!(
+                frames.abs_diff(seconds * 30) <= 3,
+                "{frames} in {seconds} s"
+            );
+            let sound = ffmpeg()
+                .arg("-i")
+                .arg(&clip.output)
+                .args(["-map", "0:a", "-f", "null", "-"])
+                .status()
+                .unwrap();
+            assert!(!sound.success(), "there is an audio track");
         }
+        // The temporary folders are gone: two inputs and four clips are left.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 6);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn videos_with_different_settings_are_not_joined() {
+        let (folder, reel) = samples("mismatch", &["320x180", "640x360"]);
+        let error = clips(&folder, vec![(reel.segments(15.0, 25.0), "")]).unwrap_err();
+        assert!(error.to_string().contains("different settings"), "{error}");
+        let separate = vec![
+            (reel.segments(0.0, 5.0), ""),
+            (reel.segments(20.0, 25.0), ""),
+        ];
+        assert!(clips(&folder, separate).is_ok());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn a_failed_export_reports_the_error() {
-        let (folder, path) = sample("failure");
+        let (folder, reel) = samples("failure", &["320x180"]);
         let missing = folder.join("missing");
-        let clips = clips(&path, &missing, &[(0.0, 5.0, "")]);
-        let export = Export::start(path, missing, clips, || ());
-        let error = wait_for(|| export.state().result).unwrap_err();
+        let clips = clips(&missing, vec![(reel.segments(0.0, 5.0), "")]).unwrap();
+        let error = export(&missing, clips).unwrap_err();
         assert!(error.contains("Could not write"), "{error}");
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn the_player_shows_stills_and_plays_to_the_end() {
-        let (folder, path) = sample("player");
-        let mut player = Player::new(path.clone(), 20.0, || ());
+    fn the_player_shows_stills_and_plays_across_videos() {
+        let (folder, reel) = samples("player", &["320x180", "640x360"]);
+        let mut player = Player::new(reel.clone(), || ());
         player.still(3.0);
-        player.still(20.0);
+        player.still(40.0);
         let frame = wait_for(|| player.take_frame().filter(|f| player.is_current(f)));
-        assert_eq!(frame.time, 20.0);
+        assert_eq!(frame.time, 40.0);
         assert!(frame.rgba.iter().any(|&b| b != frame.rgba[0]));
 
-        player.play(4.0, 16.0);
+        player.play(8.0, 16.0);
         let started = Instant::now();
-        let frame = wait_for(|| player.take_frame().filter(|f| player.is_current(f)));
-        assert!((4.0..8.0).contains(&frame.time), "{}", frame.time);
-        wait_for(|| player.ended().then_some(()));
+        let mut times = Vec::new();
+        wait_for(|| {
+            let frame = player.take_frame().filter(|f| player.is_current(f));
+            times.extend(frame.map(|f| f.time));
+            player.ended().then_some(())
+        });
         let took = started.elapsed().as_secs_f64();
-        assert!((0.7..5.0).contains(&took), "16 seconds at 16x took {took}");
+        assert!((1.5..8.0).contains(&took), "32 seconds at 16x took {took}");
+        assert!(times.is_sorted(), "{times:?}");
+        assert!(
+            times[0] < 14.0 && times[times.len() - 1] > 34.0,
+            "{times:?}"
+        );
 
-        let thumbs: Vec<_> = thumbnails(path, 20.0, 5, || ()).iter().collect();
+        let thumbs: Vec<_> = thumbnails(reel, 5, || ()).iter().collect();
         assert_eq!(thumbs.len(), 5);
         std::fs::remove_dir_all(folder).unwrap();
     }
