@@ -65,6 +65,9 @@ jobs:
           [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
           $image.Save("$PWD\screenshot.png")
           if ($app.HasExited) { throw "The app exited with code $($app.ExitCode)" }
+          $app.Refresh()
+          "Window: '$($app.MainWindowTitle)', responding: $($app.Responding)"
+          if ($app.MainWindowTitle -ne "Video Splitter" -or -not $app.Responding) { throw "The window did not open" }
           Stop-Process $app
 
       - uses: actions/upload-artifact@v4
