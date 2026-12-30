@@ -1,0 +1,25 @@
+// Do not open a console window next to the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod media;
+mod reel;
+mod sessions;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0]),
+        ..Default::default()
+    };
+    // "Open with" and dropping videos on the program pass them as arguments.
+    let videos = std::env::args_os().skip(1).map(Into::into).collect();
+    eframe::run_native(
+        "Video Splitter",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, videos)))),
+    )
+}
