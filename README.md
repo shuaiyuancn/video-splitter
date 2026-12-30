@@ -25,6 +25,8 @@ Each session becomes one small MP4 file in the folder `for rallylog`, next to th
 
 Files are named after the video they start in: `match_01.mp4`, `match_02 name.mp4` and so on. Existing files are never overwritten. The comment in each file says which part of which recording it holds, such as `match.mp4 6.200-60.000` in seconds.
 
+Tick "Send them to rallylog to be analysed" and enter the address of your rallylog to have the files uploaded as well. The button then says Export and analyse. rallylog finds the rallies and makes the summaries by itself, unless it has to ask for the corners of the court first. The app remembers the address. If an upload fails, the files stay in the folder and Send again sends the ones that are missing.
+
 Tick "Full-quality files" to get the original picture too, or instead. Those files are copied without re-encoding and go next to the first video. They can only begin at a keyframe, so they can start up to about a second before your mark. If you make both kinds, the small file starts at that same moment, so that times in both agree.
 
 ## Cut rallies in full quality

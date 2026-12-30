@@ -6,8 +6,9 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
-use crate::media::{self, Export, Player, Quality, Request};
+use crate::media::{self, Export, Player, Quality, Request, Stage};
 use crate::rallies::Rallies;
+use crate::rallylog;
 use crate::reel::{Reel, compare_names, file_name};
 use crate::sessions::{Sessions, format_time};
 
@@ -30,7 +31,37 @@ pub struct App {
     dialog: Option<Receiver<Picked>>,
     /// Rallies that wait for their recordings to be opened.
     rallies: Option<Rallies>,
+    upload: Upload,
     message: Option<Message>,
+}
+
+/// Whether and where the small files are sent. This is kept between runs.
+#[derive(Clone, Default)]
+struct Upload {
+    on: bool,
+    address: String,
+}
+
+impl Upload {
+    const ON: &str = "send to rallylog";
+    const ADDRESS: &str = "rallylog address";
+
+    fn load(storage: &dyn eframe::Storage) -> Self {
+        Self {
+            on: storage.get_string(Self::ON).is_some_and(|on| on == "yes"),
+            address: storage.get_string(Self::ADDRESS).unwrap_or_default(),
+        }
+    }
+
+    fn save(&self, storage: &mut dyn eframe::Storage) {
+        let on = if self.on { "yes" } else { "no" };
+        storage.set_string(Self::ON, on.to_owned());
+        storage.set_string(Self::ADDRESS, self.address.trim().to_owned());
+    }
+
+    fn has_address(&self) -> bool {
+        !self.address.trim().is_empty()
+    }
 }
 
 struct Opened {
@@ -55,6 +86,8 @@ enum Picked {
 struct Message {
     text: String,
     error: bool,
+    /// Where to go next.
+    link: Option<String>,
 }
 
 /// The opened videos and what the user has marked in them.
@@ -72,16 +105,23 @@ struct Project {
     folder: PathBuf,
     quality: Quality,
     export: Option<Export>,
+    /// Small files that rallylog did not receive.
+    unsent: Vec<PathBuf>,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> Self {
+    pub fn new(
+        ctx: &egui::Context,
+        files: Vec<PathBuf>,
+        storage: Option<&dyn eframe::Storage>,
+    ) -> Self {
         ctx.set_theme(egui::Theme::Dark);
         let mut app = Self {
             project: None,
             opening: None,
             dialog: None,
             rallies: None,
+            upload: storage.map(Upload::load).unwrap_or_default(),
             message: None,
         };
         if !files.is_empty() {
@@ -150,6 +190,7 @@ impl App {
                 Message {
                     text: format!("Loaded {count} rallies of {}", rallies.title),
                     error: false,
+                    link: None,
                 }
             }
             Ok(Err(missing)) => {
@@ -157,6 +198,7 @@ impl App {
                 Message {
                     text: format!("Now add {missing} to place the rallies"),
                     error: false,
+                    link: None,
                 }
             }
             Err(e) => error(format!("{e:#}")),
@@ -241,7 +283,7 @@ impl App {
         }
         if let Some(project) = &mut self.project {
             project.receive(ctx);
-            if let Some(message) = project.finish_export() {
+            if let Some(message) = project.finish_export(&self.upload) {
                 self.message = Some(message);
             }
         }
@@ -291,6 +333,9 @@ impl App {
             if let Some(message) = &self.message {
                 let color = if message.error { PLAYHEAD } else { SESSION };
                 ui.colored_label(color, &message.text);
+                if let Some(link) = &message.link {
+                    ui.hyperlink_to("Open rallylog", link);
+                }
             }
         });
     }
@@ -317,7 +362,7 @@ impl App {
                 }
             });
         });
-        let footer = 160.0;
+        let footer = 235.0;
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - footer)
             .auto_shrink([false, false])
@@ -358,15 +403,26 @@ impl App {
         ui.add_space(4.0);
         ui.add_enabled_ui(project.export.is_none(), |ui| {
             ui.checkbox(&mut project.quality.small, "Small files for rallylog");
+            ui.add_enabled_ui(project.quality.small, |ui| {
+                ui.checkbox(&mut self.upload.on, "Send them to rallylog to be analysed")
+                    .on_hover_text("rallylog finds the rallies and makes the summaries by itself");
+                if self.upload.on {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.upload.address)
+                            .hint_text("Address of your rallylog")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+            });
             ui.checkbox(&mut project.quality.full, "Full-quality files")
                 .on_hover_text("Copied without re-encoding. They can start up to a second early.");
         });
         if let Some(export) = &project.export {
             let state = export.state();
-            let what = if state.full {
-                "Full quality"
-            } else {
-                "Session"
+            let what = match state.stage {
+                Stage::Full => "Full quality",
+                Stage::Small => "Session",
+                Stage::Send => "Sending",
             };
             let current = (state.done as usize + 1).min(export.total);
             let text = format!("{what} {current} of {}", export.total);
@@ -376,16 +432,27 @@ impl App {
                 export.cancel();
             }
         } else {
+            let unsent = project.unsent.len();
+            if unsent > 0 {
+                let again = egui::Button::new(format!("Send {} again", sessions(unsent)));
+                if ui.add_enabled(self.upload.has_address(), again).clicked() {
+                    self.message = None;
+                    project.send_again(ui.ctx(), self.upload.address.clone());
+                }
+            }
             let count = project.sessions.list().len();
-            let label = match count {
-                1 => "Export 1 session".to_owned(),
-                _ => format!("Export {count} sessions"),
+            let send = self.upload.on && project.quality.small;
+            let label = match send {
+                true => format!("Export and analyse {}", sessions(count)),
+                false => format!("Export {}", sessions(count)),
             };
             let button = egui::Button::new(RichText::new(label).size(16.0))
                 .min_size(vec2(ui.available_width(), 36.0));
             let any = project.quality.small || project.quality.full;
-            if ui.add_enabled(count > 0 && any, button).clicked() {
-                let started = project.start_export(ui.ctx());
+            let ready = count > 0 && any && (!send || self.upload.has_address());
+            if ui.add_enabled(ready, button).clicked() {
+                let send_to = send.then(|| self.upload.address.clone());
+                let started = project.start_export(ui.ctx(), send_to);
                 self.message = started.err().map(|e| error(e.to_string()));
             }
         }
@@ -393,6 +460,14 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.upload.save(storage);
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        false
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.receive(&ctx);
@@ -449,6 +524,7 @@ impl Project {
                 full: false,
             },
             export: None,
+            unsent: Vec::new(),
         };
         project.show_position();
         project
@@ -861,7 +937,7 @@ impl Project {
         })
     }
 
-    fn start_export(&mut self, ctx: &egui::Context) -> anyhow::Result<()> {
+    fn start_export(&mut self, ctx: &egui::Context, send_to: Option<String>) -> anyhow::Result<()> {
         if self.playing {
             self.toggle_play();
         }
@@ -879,20 +955,47 @@ impl Project {
         let clips = media::clips(&self.folder, sessions.collect(), self.quality)?;
         let ctx = ctx.clone();
         let repaint = move || ctx.request_repaint();
-        self.export = Some(Export::start(self.output_folder(), clips, repaint));
+        self.export = Some(Export::start(self.output_folder(), clips, send_to, repaint));
         Ok(())
     }
 
-    fn finish_export(&mut self) -> Option<Message> {
-        let result = self.export.as_ref()?.state().result?;
+    fn send_again(&mut self, ctx: &egui::Context, address: String) {
+        let ctx = ctx.clone();
+        let repaint = move || ctx.request_repaint();
+        let files = std::mem::take(&mut self.unsent);
+        self.export = Some(Export::send(self.output_folder(), files, address, repaint));
+    }
+
+    fn finish_export(&mut self, upload: &Upload) -> Option<Message> {
+        let state = self.export.as_ref()?.state();
+        let result = state.result?;
         let export = self.export.take()?;
+        // Keep the ones of earlier exports that still have to be sent.
+        self.unsent.extend(state.unsent);
+        let link = (state.sent > 0).then(|| rallylog::complete(&upload.address));
         Some(match result {
+            Ok(()) if state.sent > 0 => Message {
+                text: format!("rallylog is analysing {}", sessions(state.sent)),
+                error: false,
+                link,
+            },
             Ok(()) => Message {
                 text: format!("Saved {} to {}", export.total, export.folder.display()),
                 error: false,
+                link,
             },
-            Err(text) => error(text),
+            Err(text) => Message {
+                link,
+                ..error(text)
+            },
         })
+    }
+}
+
+fn sessions(count: usize) -> String {
+    match count {
+        1 => "1 session".to_owned(),
+        _ => format!("{count} sessions"),
     }
 }
 
@@ -907,6 +1010,7 @@ fn error(text: impl Into<String>) -> Message {
     Message {
         text: text.into(),
         error: true,
+        link: None,
     }
 }
 

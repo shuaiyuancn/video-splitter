@@ -4,6 +4,7 @@
 mod app;
 mod media;
 mod rallies;
+mod rallylog;
 mod reel;
 mod sessions;
 
@@ -14,6 +15,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([900.0, 560.0]),
+        // Only settings are kept, not the size of the window.
+        persist_window: false,
         ..Default::default()
     };
     // "Open with" and dropping files on the program pass them as arguments.
@@ -21,6 +24,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Video Splitter",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, files)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, files, cc.storage)))),
     )
 }
