@@ -6,7 +6,8 @@ use eframe::egui::{
     Rect, RichText, Sense, Stroke, TextureHandle, TextureOptions, Ui, pos2, vec2,
 };
 
-use crate::media::{self, Export, Player};
+use crate::media::{self, Export, Player, Quality, Request};
+use crate::rallies::Rallies;
 use crate::reel::{Reel, compare_names, file_name};
 use crate::sessions::{Sessions, format_time};
 
@@ -27,6 +28,8 @@ pub struct App {
     /// Videos whose length is being read.
     opening: Option<Receiver<Result<Opened, String>>>,
     dialog: Option<Receiver<Picked>>,
+    /// Rallies that wait for their recordings to be opened.
+    rallies: Option<Rallies>,
     message: Option<Message>,
 }
 
@@ -44,7 +47,7 @@ enum Open {
 }
 
 enum Picked {
-    Videos(Vec<PathBuf>, Open),
+    Files(Vec<PathBuf>, Open),
     Folder(PathBuf),
     Nothing,
 }
@@ -67,29 +70,46 @@ struct Project {
     speed: usize,
     sessions: Sessions,
     folder: PathBuf,
-    /// Whether to save full-quality files besides the small ones.
-    save_full: bool,
+    quality: Quality,
     export: Option<Export>,
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, videos: Vec<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, files: Vec<PathBuf>) -> Self {
         ctx.set_theme(egui::Theme::Dark);
         let mut app = Self {
             project: None,
             opening: None,
             dialog: None,
+            rallies: None,
             message: None,
         };
-        if !videos.is_empty() {
-            app.open(ctx, videos, Open::Replace);
+        if !files.is_empty() {
+            app.open(ctx, files, Open::Replace);
         }
         app
     }
 
-    fn open(&mut self, ctx: &egui::Context, mut paths: Vec<PathBuf>, how: Open) {
+    /// Opens videos, rally files, or both together.
+    fn open(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>, how: Open) {
         if self.exporting() || self.opening.is_some() {
             self.message = Some(error("Wait until the current work is finished"));
+            return;
+        }
+        self.message = None;
+        let is_rally_file = |path: &PathBuf| {
+            path.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        };
+        let (rally_files, mut paths): (Vec<_>, Vec<_>) = paths.into_iter().partition(is_rally_file);
+        if let Some(path) = rally_files.first() {
+            match Rallies::read(path) {
+                Ok(rallies) => self.rallies = Some(rallies),
+                Err(e) => self.message = Some(error(format!("{e:#}"))),
+            }
+        }
+        if paths.is_empty() {
+            self.place_rallies();
             return;
         }
         paths.sort_by(|a, b| compare_names(&file_name(a), &file_name(b)));
@@ -105,7 +125,42 @@ impl App {
             ctx.request_repaint();
         });
         self.opening = Some(receiver);
-        self.message = None;
+    }
+
+    /// Puts waiting rallies on the timeline once their recordings are open.
+    fn place_rallies(&mut self) {
+        let Some(rallies) = self.rallies.take() else {
+            return;
+        };
+        let none = Reel::default();
+        let reel = self.project.as_ref().map_or(&none, |p| &p.reel);
+        let placed = rallies.missing(reel).and_then(|missing| {
+            if missing.is_empty() {
+                rallies.place(reel).map(Ok)
+            } else {
+                Ok(Err(missing.join(", ")))
+            }
+        });
+        self.message = Some(match placed {
+            Ok(Ok(placed)) => {
+                let count = placed.len();
+                if let Some(project) = &mut self.project {
+                    project.show_rallies(&rallies.title, placed);
+                }
+                Message {
+                    text: format!("Loaded {count} rallies of {}", rallies.title),
+                    error: false,
+                }
+            }
+            Ok(Err(missing)) => {
+                self.rallies = Some(rallies);
+                Message {
+                    text: format!("Now add {missing} to place the rallies"),
+                    error: false,
+                }
+            }
+            Err(e) => error(format!("{e:#}")),
+        });
     }
 
     fn opened(&mut self, ctx: &egui::Context, opened: Opened) {
@@ -117,6 +172,7 @@ impl App {
             }
             _ => self.project = Some(Project::new(ctx, opened.reel)),
         }
+        self.place_rallies();
     }
 
     /// Shows a system dialog on another thread, so the window keeps responding.
@@ -139,7 +195,16 @@ impl App {
                 .add_filter("Videos", &VIDEO_EXTENSIONS)
                 .add_filter("All files", &["*"])
                 .pick_files()
-                .map_or(Picked::Nothing, |paths| Picked::Videos(paths, how))
+                .map_or(Picked::Nothing, |paths| Picked::Files(paths, how))
+        });
+    }
+
+    fn pick_rallies(&mut self, ctx: &egui::Context) {
+        self.pick(ctx, || {
+            rfd::FileDialog::new()
+                .add_filter("Rallies from rallylog", &["json"])
+                .pick_file()
+                .map_or(Picked::Nothing, |path| Picked::Files(vec![path], Open::Add))
         });
     }
 
@@ -158,7 +223,7 @@ impl App {
         if let Some(picked) = self.dialog.as_ref().and_then(|r| r.try_recv().ok()) {
             self.dialog = None;
             match picked {
-                Picked::Videos(paths, how) => self.open(ctx, paths, how),
+                Picked::Files(paths, how) => self.open(ctx, paths, how),
                 Picked::Folder(folder) => {
                     if let Some(project) = &mut self.project {
                         project.folder = folder;
@@ -205,6 +270,13 @@ impl App {
             if self.project.is_some() && ui.button("Add videos…").clicked() {
                 self.pick_videos(ui.ctx(), Open::Add);
             }
+            if ui
+                .button("Load rallies…")
+                .on_hover_text("Cut the rallies you confirmed in rallylog out of the recordings")
+                .clicked()
+            {
+                self.pick_rallies(ui.ctx());
+            }
             if let Some(project) = &self.project {
                 let (index, _) = project.reel.at(project.position);
                 ui.strong(project.reel.sources[index].name());
@@ -232,8 +304,20 @@ impl App {
             project.video_list(ui);
             ui.separator();
         }
-        ui.heading("Sessions");
-        let footer = 142.0;
+        ui.horizontal(|ui| {
+            ui.heading("Sessions");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let can_join = project.sessions.list().len() > 1 && project.export.is_none();
+                if ui
+                    .add_enabled(can_join, egui::Button::new("Join all").small())
+                    .on_hover_text("Make one file from all sessions, without what is between them")
+                    .clicked()
+                {
+                    project.sessions.join_all();
+                }
+            });
+        });
+        let footer = 160.0;
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - footer)
             .auto_shrink([false, false])
@@ -247,9 +331,9 @@ impl App {
             .horizontal(|ui| {
                 ui.label("Save to");
                 if ui.button("Show").clicked() {
-                    let small = project.folder.join(media::SMALL_FOLDER);
-                    show_folder(if small.is_dir() {
-                        &small
+                    let folder = project.output_folder();
+                    show_folder(if folder.is_dir() {
+                        &folder
                     } else {
                         &project.folder
                     });
@@ -270,15 +354,13 @@ impl App {
         let Some(project) = &mut self.project else {
             return;
         };
-        ui.add(
-            egui::Label::new(project.folder.join(media::SMALL_FOLDER).to_string_lossy()).truncate(),
-        );
+        ui.add(egui::Label::new(project.output_folder().to_string_lossy()).truncate());
         ui.add_space(4.0);
-        ui.add_enabled(
-            project.export.is_none(),
-            egui::Checkbox::new(&mut project.save_full, "Also save full-quality files"),
-        )
-        .on_hover_text("They stay on this PC. Only the small files go to rallylog.");
+        ui.add_enabled_ui(project.export.is_none(), |ui| {
+            ui.checkbox(&mut project.quality.small, "Small files for rallylog");
+            ui.checkbox(&mut project.quality.full, "Full-quality files")
+                .on_hover_text("Copied without re-encoding. They can start up to a second early.");
+        });
         if let Some(export) = &project.export {
             let state = export.state();
             let what = if state.full {
@@ -301,7 +383,8 @@ impl App {
             };
             let button = egui::Button::new(RichText::new(label).size(16.0))
                 .min_size(vec2(ui.available_width(), 36.0));
-            if ui.add_enabled(count > 0, button).clicked() {
+            let any = project.quality.small || project.quality.full;
+            if ui.add_enabled(count > 0 && any, button).clicked() {
                 let started = project.start_export(ui.ctx());
                 self.message = started.err().map(|e| error(e.to_string()));
             }
@@ -361,7 +444,10 @@ impl Project {
             playing: false,
             speed: 0,
             sessions: Sessions::default(),
-            save_full: false,
+            quality: Quality {
+                small: true,
+                full: false,
+            },
             export: None,
         };
         project.show_position();
@@ -375,6 +461,31 @@ impl Project {
         self.duration = reel.duration();
         self.reel = reel;
         self.seek(self.position);
+    }
+
+    /// Replaces the marks with rallies, to be cut in full quality.
+    fn show_rallies(&mut self, title: &str, rallies: Vec<Vec<(f64, f64)>>) {
+        let first = rallies[0][0].0;
+        let named = rallies.into_iter().enumerate();
+        self.sessions.replace(
+            named
+                .map(|(i, parts)| (format!("{title} rally {:02}", i + 1), parts))
+                .collect(),
+        );
+        self.quality = Quality {
+            small: false,
+            full: true,
+        };
+        self.seek(first);
+    }
+
+    /// Small files have their own folder. Full-quality files go next to it.
+    fn output_folder(&self) -> PathBuf {
+        if self.quality.small {
+            self.folder.join(media::SMALL_FOLDER)
+        } else {
+            self.folder.clone()
+        }
     }
 
     fn receive(&mut self, ctx: &egui::Context) {
@@ -759,12 +870,16 @@ impl Project {
             let segments = parts
                 .flat_map(|p| self.reel.segments(p.start, p.end_or(self.duration)))
                 .collect();
-            (segments, session.name.as_str())
+            Request {
+                segments,
+                file: session.file.clone(),
+                name: session.name.clone(),
+            }
         });
-        let clips = media::clips(&self.folder, sessions.collect(), self.save_full)?;
+        let clips = media::clips(&self.folder, sessions.collect(), self.quality)?;
         let ctx = ctx.clone();
         let repaint = move || ctx.request_repaint();
-        self.export = Some(Export::start(self.folder.clone(), clips, repaint));
+        self.export = Some(Export::start(self.output_folder(), clips, repaint));
         Ok(())
     }
 
@@ -773,11 +888,7 @@ impl Project {
         let export = self.export.take()?;
         Some(match result {
             Ok(()) => Message {
-                text: format!(
-                    "Saved {} to {}",
-                    export.total,
-                    export.folder.join(media::SMALL_FOLDER).display()
-                ),
+                text: format!("Saved {} to {}", export.total, export.folder.display()),
                 error: false,
             },
             Err(text) => error(text),

@@ -370,10 +370,27 @@ pub fn thumbnails(
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub segments: Vec<Segment>,
-    /// The small file for rallylog.
-    pub small: PathBuf,
-    /// The full-quality file, if the user wants one.
+    /// The small file for rallylog, if wanted.
+    pub small: Option<PathBuf>,
+    /// The full-quality file, if wanted.
     pub full: Option<PathBuf>,
+}
+
+/// A session as the user marked it.
+#[derive(Clone, Default)]
+pub struct Request {
+    pub segments: Vec<Segment>,
+    /// The start of the file name. By default it is made from the first video.
+    pub file: Option<String>,
+    /// Added to the file name.
+    pub name: String,
+}
+
+/// Which files to make for each session.
+#[derive(Clone, Copy)]
+pub struct Quality {
+    pub small: bool,
+    pub full: bool,
 }
 
 impl Clip {
@@ -382,15 +399,11 @@ impl Clip {
     }
 }
 
-/// Plans the files for each session, given its pieces and name. Files are named
-/// after the first video in them and never overwrite anything.
-pub fn clips(
-    folder: &Path,
-    sessions: Vec<(Vec<Segment>, &str)>,
-    save_full: bool,
-) -> Result<Vec<Clip>> {
-    let mut clips = Vec::new();
-    for (i, (segments, name)) in sessions.into_iter().enumerate() {
+/// Plans the files for each session. They never overwrite anything.
+pub fn clips(folder: &Path, sessions: Vec<Request>, quality: Quality) -> Result<Vec<Clip>> {
+    let mut clips: Vec<Clip> = Vec::new();
+    for (i, session) in sessions.into_iter().enumerate() {
+        let segments = session.segments;
         let number = i + 1;
         let first = &segments
             .first()
@@ -403,9 +416,14 @@ pub fn clips(
                 other.source.name()
             );
         }
-        let stem = first.path.file_stem().unwrap_or_default();
-        let mut base = format!("{}_{number:02}", stem.to_string_lossy());
-        let name = safe_name(name);
+        let mut base = match session.file {
+            Some(file) => safe_name(&file),
+            None => {
+                let stem = first.path.file_stem().unwrap_or_default();
+                format!("{}_{number:02}", stem.to_string_lossy())
+            }
+        };
+        let name = safe_name(&session.name);
         if !name.is_empty() {
             base = format!("{base} {name}");
         }
@@ -420,8 +438,8 @@ pub fn clips(
         }
         clips.push(Clip {
             segments,
-            small,
-            full: save_full.then_some(full),
+            small: quality.small.then_some(small),
+            full: quality.full.then_some(full),
         });
     }
     Ok(clips)
@@ -451,8 +469,13 @@ fn export_full(
 }
 
 /// Encodes the small file for rallylog.
-fn export_small(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
-    if let Some(folder) = clip.small.parent() {
+fn export_small(
+    clip: &Clip,
+    output: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(f64),
+) -> Result<()> {
+    if let Some(folder) = output.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("Could not create the folder {}", folder.display()))?;
     }
@@ -462,7 +485,12 @@ fn export_small(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Res
         // The full file can start before the mark. Encoding that file, not the
         // recording, keeps times in both the same.
         command.arg("-i").arg(full);
-        1
+        let source = open(full.clone())?;
+        vec![Segment {
+            start: 0.0,
+            end: source.duration,
+            source,
+        }]
     } else {
         for segment in &clip.segments {
             command
@@ -470,27 +498,27 @@ fn export_small(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Res
                 .args(["-t", &(segment.end - segment.start).to_string(), "-i"])
                 .arg(&segment.source.path);
         }
-        // Remember where the session came from, so that times in the small file
-        // can be found in the recordings again.
-        command.args(["-metadata", &format!("comment={}", origin(&clip.segments))]);
-        clip.segments.len()
+        clip.segments.clone()
     };
+    // Remember where the picture came from, so that times in the small file can
+    // be found in full quality again.
+    command.args(["-metadata", &format!("comment={}", origin(&inputs))]);
     let mut filter = String::new();
-    for i in 0..inputs {
+    for i in 0..inputs.len() {
         filter += &format!("[{i}:V:0]{SMALL_FILTER}[v{i}];");
     }
-    for i in 0..inputs {
+    for i in 0..inputs.len() {
         filter += &format!("[v{i}]");
     }
-    filter += &format!("concat=n={inputs}:v=1[out]");
+    filter += &format!("concat=n={}:v=1[out]", inputs.len());
     command
         .args(["-filter_complex", &filter, "-map", "[out]"])
         .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
         .args(["-maxrate", "4M", "-bufsize", "8M"])
         // A keyframe every second keeps seeking quick in the browser.
         .args(["-g", "30", "-movflags", "+faststart"]);
-    let result = run_export(command, &clip.small, clip.duration(), cancel, progress);
-    clean_up(result, &clip.small)
+    let result = run_export(command, output, clip.duration(), cancel, progress);
+    clean_up(result, output)
 }
 
 /// Lists the pieces with their times in seconds: `a.mp4 6.200-60.000; b.mp4 0.000-9.500`.
@@ -665,8 +693,10 @@ impl Export {
                     }
                 }
                 for (i, clip) in clips.iter().enumerate() {
-                    report(false, i as f64);
-                    export_small(clip, &cancel, |part| report(false, i as f64 + part))?;
+                    if let Some(small) = &clip.small {
+                        report(false, i as f64);
+                        export_small(clip, small, &cancel, |part| report(false, i as f64 + part))?;
+                    }
                 }
                 Ok(())
             };
@@ -709,6 +739,38 @@ mod tests {
             reel.sources.push(open(path).unwrap());
         }
         (folder, reel)
+    }
+
+    const SMALL: Quality = Quality {
+        small: true,
+        full: false,
+    };
+    const FULL: Quality = Quality {
+        small: false,
+        full: true,
+    };
+
+    fn request(segments: Vec<Segment>, name: &str) -> Request {
+        Request {
+            segments,
+            file: None,
+            name: name.to_owned(),
+        }
+    }
+
+    fn comment(path: &Path) -> String {
+        let output = ffmpeg()
+            .arg("-i")
+            .arg(path)
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stderr).into_owned();
+        let line = text
+            .lines()
+            .find(|l| l.trim().starts_with("comment"))
+            .unwrap();
+        line.split_once(": ").unwrap().1.to_owned()
     }
 
     fn wait_for<T>(mut check: impl FnMut() -> Option<T>) -> T {
@@ -762,13 +824,18 @@ mod tests {
         let (folder, reel) = samples("names", &["320x180"]);
         std::fs::write(folder.join("court's 1_01.mp4"), "").unwrap();
         let sessions = vec![
-            (reel.segments(0.0, 1.0), ""),
-            (reel.segments(1.0, 2.0), "Ann"),
+            request(reel.segments(0.0, 1.0), ""),
+            request(reel.segments(1.0, 2.0), "Ann"),
+            Request {
+                file: Some("A/B rally 1".to_owned()),
+                ..request(reel.segments(2.0, 3.0), "")
+            },
         ];
-        let clips = clips(&folder, sessions, false).unwrap();
+        let clips = clips(&folder, sessions, SMALL).unwrap();
         let small = folder.join(SMALL_FOLDER);
-        assert_eq!(clips[0].small, small.join("court's 1_01 (2).mp4"));
-        assert_eq!(clips[1].small, small.join("court's 1_02 Ann.mp4"));
+        assert_eq!(clips[0].small, Some(small.join("court's 1_01 (2).mp4")));
+        assert_eq!(clips[1].small, Some(small.join("court's 1_02 Ann.mp4")));
+        assert_eq!(clips[2].small, Some(small.join("AB rally 1.mp4")));
         assert_eq!(clips[1].full, None);
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -782,13 +849,13 @@ mod tests {
         let clips = clips(
             &folder,
             vec![
-                (reel.segments(2.0, 7.0), ""),
+                request(reel.segments(2.0, 7.0), ""),
                 // Starts at the keyframe half a second earlier.
-                (reel.segments(10.5, 20.0), "late"),
-                (reel.segments(15.0, 25.0), "across"),
-                (skipping, "joined"),
+                request(reel.segments(10.5, 20.0), "late"),
+                request(reel.segments(15.0, 25.0), "across"),
+                request(skipping, "joined"),
             ],
-            true,
+            FULL,
         )
         .unwrap();
         export(&folder, clips.clone()).unwrap();
@@ -812,9 +879,9 @@ mod tests {
                 .unwrap();
             assert!(!sound.success(), "there is an audio track");
         }
-        // The temporary folders are gone. Two inputs, four full files and
-        // the folder with the small ones are left.
-        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 7);
+        // The temporary folders are gone. Two inputs and four full
+        // files are left.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 6);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -840,14 +907,18 @@ mod tests {
         let (folder, reel) = samples("small", &["1920x1080", "1920x1080", "320x180"]);
         let mut joined = reel.segments(2.5, 5.0);
         joined.extend(reel.segments(18.5, 23.0));
-        let sessions = vec![(joined, "joined"), (reel.segments(42.5, 45.0), "")];
-        let clips = clips(&folder, sessions, false).unwrap();
+        let sessions = vec![
+            request(joined, "joined"),
+            request(reel.segments(42.5, 45.0), ""),
+        ];
+        let clips = clips(&folder, sessions, SMALL).unwrap();
         export(&folder, clips.clone()).unwrap();
         // The cuts are exact, although they are not at keyframes.
-        check_rules_of_rallylog(&clips[0].small, "1280x720", 7.0);
-        check_rules_of_rallylog(&clips[1].small, "320x180", 2.5);
+        let small = |i: usize| clips[i].small.as_ref().unwrap();
+        check_rules_of_rallylog(small(0), "1280x720", 7.0);
+        check_rules_of_rallylog(small(1), "320x180", 2.5);
         assert_eq!(
-            origin(&clips[0].segments),
+            comment(small(0)),
             "court's 1.mp4 2.500-5.000; court's 1.mp4 18.500-20.000; court's 2.mp4 0.000-3.000"
         );
         // Three inputs and the folder with the small files, but no full files.
@@ -858,25 +929,36 @@ mod tests {
     #[test]
     fn small_and_full_files_have_the_same_times() {
         let (folder, reel) = samples("both", &["320x180"]);
-        let clips = clips(&folder, vec![(reel.segments(2.5, 6.0), "")], true).unwrap();
+        let both = Quality {
+            small: true,
+            full: true,
+        };
+        let clips = clips(&folder, vec![request(reel.segments(2.5, 6.0), "")], both).unwrap();
         export(&folder, clips.clone()).unwrap();
         let full = clips[0].full.as_ref().unwrap();
-        assert_eq!(clips[0].small.file_name(), full.file_name());
+        let small = clips[0].small.as_ref().unwrap();
+        assert_eq!(small.file_name(), full.file_name());
+        assert!(
+            comment(small).starts_with("court's 1_01.mp4 0.000-4.0"),
+            "{}",
+            comment(small)
+        );
         let length = open(full.clone()).unwrap().duration;
-        check_rules_of_rallylog(&clips[0].small, "320x180", length);
+        check_rules_of_rallylog(small, "320x180", length);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn videos_with_different_settings_are_not_joined() {
         let (folder, reel) = samples("mismatch", &["320x180", "640x360"]);
-        let error = clips(&folder, vec![(reel.segments(15.0, 25.0), "")], false).unwrap_err();
+        let error =
+            clips(&folder, vec![request(reel.segments(15.0, 25.0), "")], SMALL).unwrap_err();
         assert!(error.to_string().contains("different settings"), "{error}");
         let separate = vec![
-            (reel.segments(0.0, 5.0), ""),
-            (reel.segments(20.0, 25.0), ""),
+            request(reel.segments(0.0, 5.0), ""),
+            request(reel.segments(20.0, 25.0), ""),
         ];
-        assert!(clips(&folder, separate, false).is_ok());
+        assert!(clips(&folder, separate, SMALL).is_ok());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -884,7 +966,7 @@ mod tests {
     fn a_failed_export_reports_the_error() {
         let (folder, reel) = samples("failure", &["320x180"]);
         let missing = folder.join("missing");
-        let clips = clips(&missing, vec![(reel.segments(0.0, 5.0), "")], true).unwrap();
+        let clips = clips(&missing, vec![request(reel.segments(0.0, 5.0), "")], FULL).unwrap();
         let error = export(&missing, clips).unwrap_err();
         assert!(error.contains("Could not write"), "{error}");
         std::fs::remove_dir_all(folder).unwrap();
