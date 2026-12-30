@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
+use crate::rallylog::Rallylog;
 use crate::reel::{Reel, Segment, Source};
 
 /// Every preview frame is letterboxed to this size, so no video size is needed.
@@ -660,47 +661,92 @@ pub struct Export {
     cancel: Arc<AtomicBool>,
 }
 
+/// What an export is doing, in this order.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Stage {
+    Full,
+    #[default]
+    Small,
+    Send,
+}
+
 #[derive(Clone, Default)]
 pub struct ExportState {
-    /// Whether the full-quality files are being written, which happens first.
-    pub full: bool,
+    pub stage: Stage,
     /// Finished files, plus the finished part of the current one.
     pub done: f64,
+    /// How many sessions rallylog has received.
+    pub sent: usize,
+    /// Files that were written but that rallylog did not receive.
+    pub unsent: Vec<PathBuf>,
     pub result: Option<Result<(), String>>,
 }
 
 impl Export {
-    pub fn start(folder: PathBuf, clips: Vec<Clip>, repaint: impl Fn() + Send + 'static) -> Self {
+    /// Writes the files of each clip. With an address, the small ones then go
+    /// to rallylog.
+    pub fn start(
+        folder: PathBuf,
+        clips: Vec<Clip>,
+        send_to: Option<String>,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
+        Self::spawn(clips.len(), folder, repaint, move |run| {
+            let rallylog = send_to.as_deref().map(Rallylog::connect).transpose()?;
+            for (i, clip) in clips.iter().enumerate() {
+                if let Some(full) = &clip.full {
+                    let progress = |part| run.report(Stage::Full, i as f64 + part);
+                    export_full(clip, full, run.cancel, progress)?;
+                }
+            }
+            let mut small_files = Vec::new();
+            for (i, clip) in clips.iter().enumerate() {
+                if let Some(small) = &clip.small {
+                    run.report(Stage::Small, i as f64);
+                    let progress = |part| run.report(Stage::Small, i as f64 + part);
+                    export_small(clip, small, run.cancel, progress)?;
+                    small_files.push(small.clone());
+                }
+            }
+            match rallylog {
+                Some(rallylog) => run.send(&rallylog, small_files),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Sends files that were written before.
+    pub fn send(
+        folder: PathBuf,
+        files: Vec<PathBuf>,
+        address: String,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
+        Self::spawn(files.len(), folder, repaint, move |run| {
+            run.state.lock().unwrap().unsent.clone_from(&files);
+            run.send(&Rallylog::connect(&address)?, files)
+        })
+    }
+
+    fn spawn(
+        total: usize,
+        folder: PathBuf,
+        repaint: impl Fn() + Send + 'static,
+        work: impl FnOnce(&Run) -> Result<()> + Send + 'static,
+    ) -> Self {
         let export = Self {
-            total: clips.len(),
+            total,
             folder,
             state: Arc::default(),
             cancel: Arc::default(),
         };
         let (state, cancel) = (export.state.clone(), export.cancel.clone());
         std::thread::spawn(move || {
-            let report = |full, done| {
-                let mut state = state.lock().unwrap();
-                state.full = full;
-                state.done = done;
-                drop(state);
-                repaint();
-            };
-            let export = || {
-                for (i, clip) in clips.iter().enumerate() {
-                    if let Some(full) = &clip.full {
-                        export_full(clip, full, &cancel, |part| report(true, i as f64 + part))?;
-                    }
-                }
-                for (i, clip) in clips.iter().enumerate() {
-                    if let Some(small) = &clip.small {
-                        report(false, i as f64);
-                        export_small(clip, small, &cancel, |part| report(false, i as f64 + part))?;
-                    }
-                }
-                Ok(())
-            };
-            let result: Result<()> = export();
+            let result = work(&Run {
+                state: &state,
+                cancel: &cancel,
+                repaint: &repaint,
+            });
             state.lock().unwrap().result = Some(result.map_err(|e| format!("{e:#}")));
             repaint();
         });
@@ -713,6 +759,37 @@ impl Export {
 
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The export as its own thread sees it.
+struct Run<'a> {
+    state: &'a Mutex<ExportState>,
+    cancel: &'a AtomicBool,
+    repaint: &'a dyn Fn(),
+}
+
+impl Run<'_> {
+    fn report(&self, stage: Stage, done: f64) {
+        let mut state = self.state.lock().unwrap();
+        state.stage = stage;
+        state.done = done;
+        drop(state);
+        (self.repaint)();
+    }
+
+    /// Sends the files one by one and keeps track of the ones still to go.
+    fn send(&self, rallylog: &Rallylog, files: Vec<PathBuf>) -> Result<()> {
+        self.state.lock().unwrap().unsent.clone_from(&files);
+        for (i, file) in files.iter().enumerate() {
+            self.report(Stage::Send, i as f64);
+            let progress = |part| self.report(Stage::Send, i as f64 + part);
+            rallylog.send(file, self.cancel, progress)?;
+            let mut state = self.state.lock().unwrap();
+            state.sent += 1;
+            state.unsent.remove(0);
+        }
+        Ok(())
     }
 }
 
@@ -785,7 +862,7 @@ mod tests {
     }
 
     fn export(folder: &Path, clips: Vec<Clip>) -> Result<(), String> {
-        let export = Export::start(folder.to_owned(), clips, || ());
+        let export = Export::start(folder.to_owned(), clips, None, || ());
         wait_for(|| export.state().result)
     }
 
@@ -1000,6 +1077,67 @@ mod tests {
 
         let thumbs: Vec<_> = thumbnails(reel, 5, || ()).iter().collect();
         assert_eq!(thumbs.len(), 5);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn small_files_are_sent_and_the_rest_can_follow_later() {
+        use crate::rallylog::tests::{CREATED, FULL_DISK, HEALTHY, server};
+
+        let (folder, reel) = samples("send", &["320x180"]);
+        let sessions = [(1.0, 3.0), (5.0, 8.0), (10.0, 12.0)];
+        let requests = sessions.map(|(a, b)| request(reel.segments(a, b), ""));
+        let clips = clips(&folder, requests.to_vec(), SMALL).unwrap();
+        let files: Vec<_> = clips.iter().filter_map(|c| c.small.clone()).collect();
+        let finish = |export: Export| {
+            while export.state().result.is_none() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            export.state()
+        };
+
+        // The second upload fails, so that one and the third are still to go.
+        let (address, _requests) = server(vec![HEALTHY, CREATED, FULL_DISK]);
+        let state = finish(Export::start(folder.clone(), clips, Some(address), || ()));
+        assert!(state.result.unwrap().unwrap_err().contains("500"));
+        assert_eq!(state.sent, 1);
+        assert_eq!(state.unsent, files[1..]);
+        assert!(files.iter().all(|file| file.exists()));
+
+        let (address, _requests) = server(vec![HEALTHY, CREATED, CREATED]);
+        let state = finish(Export::send(folder.clone(), state.unsent, address, || ()));
+        assert_eq!(state.result, Some(Ok(())));
+        assert_eq!(state.sent, 2);
+        assert_eq!(state.unsent, Vec::<PathBuf>::new());
+
+        // Without rallylog nothing is written, and nothing is lost.
+        let (address, _requests) = server(vec![FULL_DISK]);
+        let more = super::clips(&folder, requests.to_vec(), SMALL).unwrap();
+        let file = more[0].small.clone().unwrap();
+        let state = finish(Export::start(folder.clone(), more, Some(address), || ()));
+        assert!(state.result.unwrap().is_err());
+        assert!(!file.exists());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Sends to a running rallylog: `RALLYLOG=http://… cargo test -- --ignored`.
+    #[test]
+    #[ignore = "needs a rallylog"]
+    fn a_real_rallylog_takes_the_file() {
+        let (folder, reel) = samples("real", &["1280x720"]);
+        let clips = clips(
+            &folder,
+            vec![request(reel.segments(2.0, 9.0), "real")],
+            SMALL,
+        )
+        .unwrap();
+        let address = std::env::var("RALLYLOG").unwrap();
+        let export = Export::start(folder.clone(), clips, Some(address), || ());
+        while export.state().result.is_none() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(export.state().result, Some(Ok(())));
+        assert_eq!(export.state().sent, 1);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }
