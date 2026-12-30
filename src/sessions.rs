@@ -23,6 +23,8 @@ pub struct Session {
     /// Never empty, in order, without overlaps. Only the last can be open.
     parts: Vec<Part>,
     pub name: String,
+    /// The start of the file name, if it does not follow from the video.
+    pub file: Option<String>,
 }
 
 impl Session {
@@ -30,6 +32,7 @@ impl Session {
         Self {
             parts: vec![Part { start, end }],
             name: String::new(),
+            file: None,
         }
     }
 
@@ -92,6 +95,7 @@ impl Session {
         Some(Self {
             parts: after,
             name: String::new(),
+            file: None,
         })
     }
 }
@@ -167,6 +171,46 @@ impl Sessions {
             }
             Ok(())
         })
+    }
+
+    /// Joins all sessions into one. What lies between them is left out.
+    pub fn join_all(&mut self) {
+        self.edit(|list| {
+            let rest = list.split_off(1.min(list.len()));
+            if let Some(first) = list.first_mut() {
+                first.parts.extend(rest.into_iter().flat_map(|s| s.parts));
+                // "game rally 01" becomes "game rallies".
+                let title = first.file.as_ref().and_then(|f| f.rsplit_once(" rally "));
+                match title.map(|(title, _)| format!("{title} rallies")) {
+                    Some(file) => first.file = Some(file),
+                    None => first.name = "joined".to_owned(),
+                }
+            }
+            Ok(())
+        })
+        .expect("joining all sessions cannot fail");
+    }
+
+    /// Replaces all sessions. Each new one has a file name and closed parts.
+    pub fn replace(&mut self, sessions: Vec<(String, Vec<(f64, f64)>)>) {
+        self.edit(|list| {
+            *list = sessions
+                .into_iter()
+                .map(|(file, parts)| Session {
+                    parts: parts
+                        .into_iter()
+                        .map(|(start, end)| Part {
+                            start,
+                            end: Some(end),
+                        })
+                        .collect(),
+                    name: String::new(),
+                    file: Some(file),
+                })
+                .collect();
+            Ok(())
+        })
+        .expect("replacing sessions cannot fail");
     }
 
     pub fn set_start(&mut self, index: usize, t: f64) -> Result<(), &'static str> {
@@ -329,6 +373,24 @@ mod tests {
         s.split(30.0).unwrap();
         s.join_next(0).unwrap();
         assert_eq!(ranges(&s), [[(10.0, Some(50.0))]]);
+    }
+
+    #[test]
+    fn replaced_sessions_can_be_joined_and_undone() {
+        let mut s = marked(&[(1.0, 2.0)]);
+        let file = |n| format!("game rally {n}");
+        s.replace(vec![
+            (file(1), vec![(10.0, 20.0)]),
+            (file(2), vec![(30.0, 40.0), (50.0, 60.0)]),
+        ]);
+        s.join_all();
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.list()[0].parts().len(), 3);
+        assert_eq!(s.list()[0].file.as_deref(), Some("game rallies"));
+        s.undo();
+        assert_eq!(s.list()[1].file, Some(file(2)));
+        s.undo();
+        assert_eq!(ranges(&s), [[(1.0, Some(2.0))]]);
     }
 
     #[test]

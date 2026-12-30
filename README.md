@@ -25,7 +25,20 @@ Each session becomes one small MP4 file in the folder `for rallylog`, next to th
 
 Files are named after the video they start in: `match_01.mp4`, `match_02 name.mp4` and so on. Existing files are never overwritten. The comment in each file says which part of which recording it holds, such as `match.mp4 6.200-60.000` in seconds.
 
-Tick "Also save full-quality files" to get the original picture too. Those files are copied without re-encoding and stay next to the first video. They can only begin at a keyframe, so they can start slightly before your mark. The small file then starts at that same moment, so that times in both agree.
+Tick "Full-quality files" to get the original picture too, or instead. Those files are copied without re-encoding and go next to the first video. They can only begin at a keyframe, so they can start up to about a second before your mark. If you make both kinds, the small file starts at that same moment, so that times in both agree.
+
+## Cut rallies in full quality
+
+Once you have confirmed rallies in rallylog, you can cut them out of the original recordings.
+
+1. On the game page in rallylog, choose Rally times under Download rallies.
+2. Drop that file on the window together with the recordings, or press Load rallies… when they are open. If a recording is missing, the app names it.
+3. Check the rallies on the timeline and change them if you like. Press Join all if you want one video without the breaks instead of a file for each rally.
+4. Press Export.
+
+The files are named after the game, such as `match_01 rally 03.mp4`. The recordings are found by file name, so do not rename them.
+
+A game that was not exported with this app, or was exported before it noted its recordings, does not say where it came from. In that case, open only the video that has the same times as the uploaded one.
 
 ## Keys
 

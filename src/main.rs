@@ -3,6 +3,7 @@
 
 mod app;
 mod media;
+mod rallies;
 mod reel;
 mod sessions;
 
@@ -15,11 +16,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
-    // "Open with" and dropping videos on the program pass them as arguments.
-    let videos = std::env::args_os().skip(1).map(Into::into).collect();
+    // "Open with" and dropping files on the program pass them as arguments.
+    let files = std::env::args_os().skip(1).map(Into::into).collect();
     eframe::run_native(
         "Video Splitter",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, videos)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(&cc.egui_ctx, files)))),
     )
 }
