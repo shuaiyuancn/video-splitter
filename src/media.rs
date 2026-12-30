@@ -22,11 +22,10 @@ const KEYFRAME_SPEED: f64 = 8.0;
 /// Stills are taken this far from the end at the latest, where a frame exists.
 const END_MARGIN: f64 = 0.1;
 
-/// The folder for small copies, inside the folder the sessions are saved to.
-/// A copy has the same name as its session, because rallylog shows that name.
-pub const COPIES: &str = "for rallylog";
-/// rallylog uses a copy as it is only if it is no larger or faster than this.
-const COPY_FILTER: &str =
+/// The folder for the small files, inside the folder the user picked.
+pub const SMALL_FOLDER: &str = "for rallylog";
+/// rallylog uses a file as it is only if it is no larger or faster than this.
+const SMALL_FILTER: &str =
     "fps=30:start_time=0,scale=-2:'trunc(min(720,ih)/2)*2':out_range=tv,format=yuv420p";
 
 /// Finds ffmpeg next to this program first, then on the PATH.
@@ -367,13 +366,14 @@ pub fn thumbnails(
     receiver
 }
 
-/// One file to export, made of one or more pieces.
+/// One session to export, made of one or more pieces.
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub segments: Vec<Segment>,
-    pub output: PathBuf,
-    /// Where the small copy for rallylog goes.
-    pub copy: PathBuf,
+    /// The small file for rallylog.
+    pub small: PathBuf,
+    /// The full-quality file, if the user wants one.
+    pub full: Option<PathBuf>,
 }
 
 impl Clip {
@@ -382,9 +382,13 @@ impl Clip {
     }
 }
 
-/// Plans the file for each session, given its pieces and name. Files are named
+/// Plans the files for each session, given its pieces and name. Files are named
 /// after the first video in them and never overwrite anything.
-pub fn clips(folder: &Path, sessions: Vec<(Vec<Segment>, &str)>) -> Result<Vec<Clip>> {
+pub fn clips(
+    folder: &Path,
+    sessions: Vec<(Vec<Segment>, &str)>,
+    save_full: bool,
+) -> Result<Vec<Clip>> {
     let mut clips = Vec::new();
     for (i, (segments, name)) in sessions.into_iter().enumerate() {
         let number = i + 1;
@@ -405,18 +409,19 @@ pub fn clips(folder: &Path, sessions: Vec<(Vec<Segment>, &str)>) -> Result<Vec<C
         if !name.is_empty() {
             base = format!("{base} {name}");
         }
-        let paths = |file: String| (folder.join(&file), folder.join(COPIES).join(&file));
-        let (mut output, mut copy) = paths(format!("{base}.mp4"));
+        // Both files always get the same name, so check both places.
+        let paths = |file: String| (folder.join(SMALL_FOLDER).join(&file), folder.join(&file));
+        let (mut small, mut full) = paths(format!("{base}.mp4"));
         for n in 2.. {
-            if !output.exists() && !copy.exists() {
+            if !small.exists() && !full.exists() {
                 break;
             }
-            (output, copy) = paths(format!("{base} ({n}).mp4"));
+            (small, full) = paths(format!("{base} ({n}).mp4"));
         }
         clips.push(Clip {
             segments,
-            output,
-            copy,
+            small,
+            full: save_full.then_some(full),
         });
     }
     Ok(clips)
@@ -431,46 +436,90 @@ fn safe_name(name: &str) -> String {
     kept.trim().trim_end_matches('.').to_owned()
 }
 
-/// Writes one clip without re-encoding. Nothing is left behind if it fails.
-fn export_clip(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
+/// Writes the full-quality file without re-encoding.
+fn export_full(
+    clip: &Clip,
+    output: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(f64),
+) -> Result<()> {
     let result = match clip.segments.as_slice() {
-        [segment] => copy_segment(segment, &clip.output, cancel, progress),
-        _ => join_segments(clip, cancel, progress),
+        [segment] => copy_segment(segment, output, cancel, progress),
+        _ => join_segments(clip, output, cancel, progress),
     };
-    if result.is_err() {
-        let _ = std::fs::remove_file(&clip.output);
-    }
-    result.with_context(|| format!("Could not write {}", clip.output.display()))
+    clean_up(result, output)
 }
 
-/// Encodes the exported session again as a small file for rallylog. It is made
-/// from that file, not from the recording, so times in both are the same.
-fn make_copy(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
-    if let Some(folder) = clip.copy.parent() {
+/// Encodes the small file for rallylog.
+fn export_small(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
+    if let Some(folder) = clip.small.parent() {
         std::fs::create_dir_all(folder)
             .with_context(|| format!("Could not create the folder {}", folder.display()))?;
     }
     let mut command = ffmpeg();
+    command.args(["-v", "error", "-n"]);
+    let inputs = if let Some(full) = &clip.full {
+        // The full file can start before the mark. Encoding that file, not the
+        // recording, keeps times in both the same.
+        command.arg("-i").arg(full);
+        1
+    } else {
+        for segment in &clip.segments {
+            command
+                .args(["-ss", &segment.start.to_string()])
+                .args(["-t", &(segment.end - segment.start).to_string(), "-i"])
+                .arg(&segment.source.path);
+        }
+        // Remember where the session came from, so that times in the small file
+        // can be found in the recordings again.
+        command.args(["-metadata", &format!("comment={}", origin(&clip.segments))]);
+        clip.segments.len()
+    };
+    let mut filter = String::new();
+    for i in 0..inputs {
+        filter += &format!("[{i}:V:0]{SMALL_FILTER}[v{i}];");
+    }
+    for i in 0..inputs {
+        filter += &format!("[v{i}]");
+    }
+    filter += &format!("concat=n={inputs}:v=1[out]");
     command
-        .args(["-v", "error", "-n", "-i"])
-        .arg(&clip.output)
-        .args(["-map", "0:V:0", "-vf", COPY_FILTER])
+        .args(["-filter_complex", &filter, "-map", "[out]"])
         .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23"])
         .args(["-maxrate", "4M", "-bufsize", "8M"])
         // A keyframe every second keeps seeking quick in the browser.
         .args(["-g", "30", "-movflags", "+faststart"]);
-    let result = run_export(command, &clip.copy, clip.duration(), cancel, progress);
+    let result = run_export(command, &clip.small, clip.duration(), cancel, progress);
+    clean_up(result, &clip.small)
+}
+
+/// Lists the pieces with their times in seconds: `a.mp4 6.200-60.000; b.mp4 0.000-9.500`.
+fn origin(segments: &[Segment]) -> String {
+    let pieces: Vec<_> = segments
+        .iter()
+        .map(|s| format!("{} {:.3}-{:.3}", s.source.name(), s.start, s.end))
+        .collect();
+    pieces.join("; ")
+}
+
+/// Deletes the unfinished file of a failed export and says which one it was.
+fn clean_up(result: Result<()>, output: &Path) -> Result<()> {
     if result.is_err() {
-        let _ = std::fs::remove_file(&clip.copy);
+        let _ = std::fs::remove_file(output);
     }
-    result.with_context(|| format!("Could not write {}", clip.copy.display()))
+    result.with_context(|| format!("Could not write {}", output.display()))
 }
 
 /// Copies the pieces to a temporary folder first and then joins those files.
 /// ffmpeg can also cut and join in one go, but cuts between keyframes then
 /// leave overlapping timestamps.
-fn join_segments(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Result<()> {
-    let folder = TempFolder::create(clip.output.with_extension("parts"))?;
+fn join_segments(
+    clip: &Clip,
+    output: &Path,
+    cancel: &AtomicBool,
+    progress: impl Fn(f64),
+) -> Result<()> {
+    let folder = TempFolder::create(output.with_extension("parts"))?;
     let mut list = String::new();
     let mut copied = 0.0;
     for (i, segment) in clip.segments.iter().enumerate() {
@@ -493,7 +542,7 @@ fn join_segments(clip: &Clip, cancel: &AtomicBool, progress: impl Fn(f64)) -> Re
         .arg("-i")
         .arg(folder.0.join("0.mp4"))
         .args(["-map", "0", "-map_metadata", "1", "-c", "copy"]);
-    run_export(command, &clip.output, clip.duration(), cancel, |part| {
+    run_export(command, output, clip.duration(), cancel, |part| {
         progress(0.5 + part / 2.0);
     })
 }
@@ -585,8 +634,8 @@ pub struct Export {
 
 #[derive(Clone, Default)]
 pub struct ExportState {
-    /// Whether the sessions are saved and the small copies are being made.
-    pub copying: bool,
+    /// Whether the full-quality files are being written, which happens first.
+    pub full: bool,
     /// Finished files, plus the finished part of the current one.
     pub done: f64,
     pub result: Option<Result<(), String>>,
@@ -602,26 +651,26 @@ impl Export {
         };
         let (state, cancel) = (export.state.clone(), export.cancel.clone());
         std::thread::spawn(move || {
-            let report = |copying, done| {
+            let report = |full, done| {
                 let mut state = state.lock().unwrap();
-                state.copying = copying;
+                state.full = full;
                 state.done = done;
                 drop(state);
                 repaint();
             };
-            // The copies take longest, so every session is saved before them.
-            let result = clips
-                .iter()
-                .enumerate()
-                .try_for_each(|(i, clip)| {
-                    export_clip(clip, &cancel, |part| report(false, i as f64 + part))
-                })
-                .and_then(|()| {
-                    clips.iter().enumerate().try_for_each(|(i, clip)| {
-                        report(true, i as f64);
-                        make_copy(clip, &cancel, |part| report(true, i as f64 + part))
-                    })
-                });
+            let export = || {
+                for (i, clip) in clips.iter().enumerate() {
+                    if let Some(full) = &clip.full {
+                        export_full(clip, full, &cancel, |part| report(true, i as f64 + part))?;
+                    }
+                }
+                for (i, clip) in clips.iter().enumerate() {
+                    report(false, i as f64);
+                    export_small(clip, &cancel, |part| report(false, i as f64 + part))?;
+                }
+                Ok(())
+            };
+            let result: Result<()> = export();
             state.lock().unwrap().result = Some(result.map_err(|e| format!("{e:#}")));
             repaint();
         });
@@ -716,14 +765,16 @@ mod tests {
             (reel.segments(0.0, 1.0), ""),
             (reel.segments(1.0, 2.0), "Ann"),
         ];
-        let clips = clips(&folder, sessions).unwrap();
-        assert_eq!(clips[0].output, folder.join("court's 1_01 (2).mp4"));
-        assert_eq!(clips[1].output, folder.join("court's 1_02 Ann.mp4"));
+        let clips = clips(&folder, sessions, false).unwrap();
+        let small = folder.join(SMALL_FOLDER);
+        assert_eq!(clips[0].small, small.join("court's 1_01 (2).mp4"));
+        assert_eq!(clips[1].small, small.join("court's 1_02 Ann.mp4"));
+        assert_eq!(clips[1].full, None);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
-    fn exported_clips_are_silent_and_have_the_marked_length() {
+    fn full_files_are_silent_and_have_the_marked_length() {
         let (folder, reel) = samples("export", &["320x180", "320x180"]);
         let mut skipping = reel.segments(3.0, 6.0);
         skipping.extend(reel.segments(10.0, 12.0));
@@ -737,70 +788,95 @@ mod tests {
                 (reel.segments(15.0, 25.0), "across"),
                 (skipping, "joined"),
             ],
+            true,
         )
         .unwrap();
         export(&folder, clips.clone()).unwrap();
         for (clip, seconds) in clips.iter().zip([5usize, 10, 10, 9]) {
-            let length = open(clip.output.clone()).unwrap().duration;
+            let full = clip.full.as_ref().unwrap();
+            let length = open(full.clone()).unwrap().duration;
             assert!(
                 (length - seconds as f64).abs() < 0.2,
                 "{length} vs {seconds}"
             );
-            let frames = count_frames(&clip.output, "default");
+            let frames = count_frames(full, "default");
             assert!(
                 frames.abs_diff(seconds * 30) <= 3,
                 "{frames} in {seconds} s"
             );
             let sound = ffmpeg()
                 .arg("-i")
-                .arg(&clip.output)
+                .arg(full)
                 .args(["-map", "0:a", "-f", "null", "-"])
                 .status()
                 .unwrap();
             assert!(!sound.success(), "there is an audio track");
         }
-        // The temporary folders are gone. Two inputs, four clips and the folder
-        // with the copies are left.
+        // The temporary folders are gone. Two inputs, four full files and
+        // the folder with the small ones are left.
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 7);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
-    #[test]
-    fn small_copies_follow_the_rules_of_rallylog() {
-        let (folder, reel) = samples("copy", &["1920x1080", "320x180"]);
-        let sessions = vec![
-            (reel.segments(2.5, 6.0), "big"),
-            (reel.segments(22.0, 25.0), "small"),
-        ];
-        let clips = clips(&folder, sessions).unwrap();
-        export(&folder, clips.clone()).unwrap();
-        for (clip, size) in clips.iter().zip(["1280x720", "320x180"]) {
-            assert_eq!(clip.copy.file_name(), clip.output.file_name());
-            let session = open(clip.output.clone()).unwrap();
-            let copy = open(clip.copy.clone()).unwrap();
-            assert!((session.duration - copy.duration).abs() < 0.05);
-            for expected in ["h264", "yuv420p", size] {
-                assert!(copy.format.contains(expected), "{}", copy.format);
-            }
-            assert!(!copy.format.contains("yuv420p10"));
-            let frames = count_frames(&clip.copy, "default");
-            let keyframes = count_frames(&clip.copy, "nokey");
-            assert!((frames as f64 / 30.0 - copy.duration).abs() < 0.05);
-            assert!(keyframes >= frames.div_ceil(30), "{keyframes} of {frames}");
+    fn check_rules_of_rallylog(path: &Path, size: &str, seconds: f64) {
+        let video = open(path.to_owned()).unwrap();
+        assert!(
+            (video.duration - seconds).abs() < 0.05,
+            "{}",
+            video.duration
+        );
+        for expected in ["h264", "yuv420p", size] {
+            assert!(video.format.contains(expected), "{}", video.format);
         }
+        assert!(!video.format.contains("yuv420p10"));
+        let frames = count_frames(path, "default");
+        let keyframes = count_frames(path, "nokey");
+        assert!((frames as f64 / 30.0 - seconds).abs() < 0.05, "{frames}");
+        assert!(keyframes >= frames.div_ceil(30), "{keyframes} of {frames}");
+    }
+
+    #[test]
+    fn small_files_come_straight_from_the_recording() {
+        let (folder, reel) = samples("small", &["1920x1080", "1920x1080", "320x180"]);
+        let mut joined = reel.segments(2.5, 5.0);
+        joined.extend(reel.segments(18.5, 23.0));
+        let sessions = vec![(joined, "joined"), (reel.segments(42.5, 45.0), "")];
+        let clips = clips(&folder, sessions, false).unwrap();
+        export(&folder, clips.clone()).unwrap();
+        // The cuts are exact, although they are not at keyframes.
+        check_rules_of_rallylog(&clips[0].small, "1280x720", 7.0);
+        check_rules_of_rallylog(&clips[1].small, "320x180", 2.5);
+        assert_eq!(
+            origin(&clips[0].segments),
+            "court's 1.mp4 2.500-5.000; court's 1.mp4 18.500-20.000; court's 2.mp4 0.000-3.000"
+        );
+        // Three inputs and the folder with the small files, but no full files.
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 4);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn small_and_full_files_have_the_same_times() {
+        let (folder, reel) = samples("both", &["320x180"]);
+        let clips = clips(&folder, vec![(reel.segments(2.5, 6.0), "")], true).unwrap();
+        export(&folder, clips.clone()).unwrap();
+        let full = clips[0].full.as_ref().unwrap();
+        assert_eq!(clips[0].small.file_name(), full.file_name());
+        let length = open(full.clone()).unwrap().duration;
+        check_rules_of_rallylog(&clips[0].small, "320x180", length);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]
     fn videos_with_different_settings_are_not_joined() {
         let (folder, reel) = samples("mismatch", &["320x180", "640x360"]);
-        let error = clips(&folder, vec![(reel.segments(15.0, 25.0), "")]).unwrap_err();
+        let error = clips(&folder, vec![(reel.segments(15.0, 25.0), "")], false).unwrap_err();
         assert!(error.to_string().contains("different settings"), "{error}");
         let separate = vec![
             (reel.segments(0.0, 5.0), ""),
             (reel.segments(20.0, 25.0), ""),
         ];
-        assert!(clips(&folder, separate).is_ok());
+        assert!(clips(&folder, separate, false).is_ok());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -808,7 +884,7 @@ mod tests {
     fn a_failed_export_reports_the_error() {
         let (folder, reel) = samples("failure", &["320x180"]);
         let missing = folder.join("missing");
-        let clips = clips(&missing, vec![(reel.segments(0.0, 5.0), "")]).unwrap();
+        let clips = clips(&missing, vec![(reel.segments(0.0, 5.0), "")], true).unwrap();
         let error = export(&missing, clips).unwrap_err();
         assert!(error.contains("Could not write"), "{error}");
         std::fs::remove_dir_all(folder).unwrap();

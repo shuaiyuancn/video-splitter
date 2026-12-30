@@ -67,6 +67,8 @@ struct Project {
     speed: usize,
     sessions: Sessions,
     folder: PathBuf,
+    /// Whether to save full-quality files besides the small ones.
+    save_full: bool,
     export: Option<Export>,
 }
 
@@ -231,7 +233,7 @@ impl App {
             ui.separator();
         }
         ui.heading("Sessions");
-        let footer = 118.0;
+        let footer = 142.0;
         egui::ScrollArea::vertical()
             .max_height(ui.available_height() - footer)
             .auto_shrink([false, false])
@@ -245,7 +247,12 @@ impl App {
             .horizontal(|ui| {
                 ui.label("Save to");
                 if ui.button("Show").clicked() {
-                    show_folder(&project.folder);
+                    let small = project.folder.join(media::SMALL_FOLDER);
+                    show_folder(if small.is_dir() {
+                        &small
+                    } else {
+                        &project.folder
+                    });
                 }
                 ui.add_enabled(project.export.is_none(), egui::Button::new("Change…"))
                     .clicked()
@@ -263,12 +270,19 @@ impl App {
         let Some(project) = &mut self.project else {
             return;
         };
-        ui.add(egui::Label::new(project.folder.to_string_lossy()).truncate());
+        ui.add(
+            egui::Label::new(project.folder.join(media::SMALL_FOLDER).to_string_lossy()).truncate(),
+        );
         ui.add_space(4.0);
+        ui.add_enabled(
+            project.export.is_none(),
+            egui::Checkbox::new(&mut project.save_full, "Also save full-quality files"),
+        )
+        .on_hover_text("They stay on this PC. Only the small files go to rallylog.");
         if let Some(export) = &project.export {
             let state = export.state();
-            let what = if state.copying {
-                "Small copy"
+            let what = if state.full {
+                "Full quality"
             } else {
                 "Session"
             };
@@ -347,6 +361,7 @@ impl Project {
             playing: false,
             speed: 0,
             sessions: Sessions::default(),
+            save_full: false,
             export: None,
         };
         project.show_position();
@@ -746,7 +761,7 @@ impl Project {
                 .collect();
             (segments, session.name.as_str())
         });
-        let clips = media::clips(&self.folder, sessions.collect())?;
+        let clips = media::clips(&self.folder, sessions.collect(), self.save_full)?;
         let ctx = ctx.clone();
         let repaint = move || ctx.request_repaint();
         self.export = Some(Export::start(self.folder.clone(), clips, repaint));
@@ -759,10 +774,9 @@ impl Project {
         Some(match result {
             Ok(()) => Message {
                 text: format!(
-                    "Exported {} to {}. Upload the small copies in “{}”.",
+                    "Saved {} to {}",
                     export.total,
-                    export.folder.display(),
-                    media::COPIES
+                    export.folder.join(media::SMALL_FOLDER).display()
                 ),
                 error: false,
             },

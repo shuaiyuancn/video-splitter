@@ -1,6 +1,6 @@
 # Video Splitter
 
-A Windows app for cutting long recordings into separate sessions by hand. A session can also be put together from several recordings. The app copies the video instead of re-encoding it, so exports are fast and lose no quality.
+A Windows app for cutting long recordings into separate sessions by hand, ready to upload to [rallylog](https://github.com/shuaiyuancn/rallylog). A session can also be put together from several recordings.
 
 ## Install
 
@@ -21,13 +21,11 @@ You can reorder and remove videos in the list until you place the first mark.
 
 ## Output
 
-Each session becomes an MP4 file with the original picture and no sound. It stays on your PC.
+Each session becomes one small MP4 file in the folder `for rallylog`, next to the first video. Upload that file to rallylog, which uses it as it is. It is H.264 at up to 720p and 30 fps, without sound, and it starts exactly at your mark. Make one file per game.
 
-A small copy with the same name goes into the folder `for rallylog`. That is the one to upload to [rallylog](https://github.com/shuaiyuancn/rallylog). It is H.264 at up to 720p and 30 fps, and it starts at the same moment as the full-quality file, so times marked on one fit the other. Make one file per game.
+Files are named after the video they start in: `match_01.mp4`, `match_02 name.mp4` and so on. Existing files are never overwritten. The comment in each file says which part of which recording it holds, such as `match.mp4 6.200-60.000` in seconds.
 
-The sessions are saved first and the copies after that. The copies take much longer, because they are encoded. If you cancel while they are being made, the finished sessions stay.
-
-The files are saved next to the first video, named after the video they start in: `match_01.mp4`, `match_02 name.mp4` and so on. Existing files are never overwritten.
+Tick "Also save full-quality files" to get the original picture too. Those files are copied without re-encoding and stay next to the first video. They can only begin at a keyframe, so they can start slightly before your mark. The small file then starts at that same moment, so that times in both agree.
 
 ## Keys
 
@@ -44,9 +42,8 @@ The files are saved next to the first video, named after the video they start in
 
 ## Limits
 
-- An exported file can start slightly before your mark. Without re-encoding, a cut can only begin at a keyframe, and most cameras write one every second or less.
 - A session can only combine videos recorded with the same camera settings.
-- A join needs free disk space for a second copy of that session while it is being written.
+- A joined full-quality file needs free disk space for a second copy of that session while it is being written.
 - Marks are not saved when you close the app or open other videos.
 
 ## Build
@@ -60,4 +57,4 @@ cargo run --release
 
 Pushing a tag such as `v0.1.0` publishes a release.
 
-The release bundles a build of [FFmpeg](https://ffmpeg.org) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), as a separate program under the GPL. It has to be the GPL build, because the small copies are made with x264.
+The release bundles a build of [FFmpeg](https://ffmpeg.org) from [BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds), as a separate program under the GPL. It has to be the GPL build, because the small files are made with x264.
